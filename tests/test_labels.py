@@ -141,14 +141,25 @@ def test_voluntary_delisting_uses_last_close_and_dividends() -> None:
     assert r["label"] == 1  # 0.15 > median 0.0
 
 
-def test_missing_exit_open_without_delisting_is_excluded() -> None:
+def test_missing_exit_open_slips_to_next_open() -> None:
+    # s3 suspended on exit day d4 and d5; first open after is d6 (18.0), a loser
     p = px(flat(1, {i: 100.0 for i in range(10)}) + flat(2, {i: 50.0 for i in range(10)}))
-    p = p.vstack(px(flat(3, {i: 20.0 for i in range(10) if i != 4})))
-    out = labels(p, NO_DIV, ALL, [d(0)], DAYS, H)
+    p = p.vstack(px(flat(3, {1: 20.0, 2: 20.0, 3: 20.0, 6: 18.0, 7: 18.0})))
+    dv = divs([(3, 6, 1.0), (3, 7, 5.0)])  # only the d6 dividend is inside (entry, d6]
+    out = labels(p, dv, ALL, [d(0)], DAYS, H)
+    assert sorted(out["security_id"].to_list()) == [1, 2, 3]
+    r = get(out, 0, 3)
+    assert r["fwd_ret"] == approx((18 + 1) / 20 - 1)
+    assert r["exit_slipped"] is True and r["delisted"] is False
+    assert not get(out, 0, 1)["exit_slipped"]
+    # no open within max_exit_slip trading days -> excluded
+    out = labels(p, dv, ALL, [d(0)], DAYS, H, max_exit_slip=1)
     assert sorted(out["security_id"].to_list()) == [1, 2]
-    # a delisting record whose last_date is not before the exit day does not rescue it
-    out = labels(p, NO_DIV, ALL, [d(0)], DAYS, H, delist([(3, 4, True)]))
-    assert sorted(out["security_id"].to_list()) == [1, 2]
+    q = px(flat(1, {i: 100.0 for i in range(10)}) + flat(3, {i: 20.0 for i in range(4)}))
+    assert labels(q, NO_DIV, ALL, [d(0)], DAYS, H)["security_id"].to_list() == [1]
+    # a delisting record whose last_date is not before the exit day does not change that
+    out = labels(q, NO_DIV, ALL, [d(0)], DAYS, H, delist([(3, 4, True)]))
+    assert out["security_id"].to_list() == [1]
 
 
 def test_missing_entry_open_is_excluded_even_if_delisted() -> None:
@@ -171,3 +182,33 @@ def test_non_trading_asof_enters_next_trading_day() -> None:
     out = labels(px(rows), NO_DIV, members([(1, 0, None), (2, 0, None)]), [d(1)], days, 3)
     # entry = d2 (first trading day after the holiday), exit = d5
     assert get(out, 1, 1)["fwd_ret"] == approx(0.2)
+
+
+def split_panel() -> pl.DataFrame:
+    # asof d0, entry d1, exit d4. s1 trades raw 100 before a 2:1 split on d3, 52 raw after.
+    # Adjusted (as of the fetch date) pre-split prices are halved: entry 50, exit 52.
+    rows = flat(1, {0: 50.0, 1: 50.0, 2: 50.0, 3: 51.0, 4: 52.0, 5: 52.0})
+    rows += flat(2, {i: 10.0 for i in range(10)}) + flat(3, {i: 10.0 for i in range(10)})
+    return px(rows)
+
+
+def test_split_in_window_with_prior_dividend() -> None:
+    sf = pl.DataFrame(
+        {"security_id": [1], "ex_date": [d(3)], "factor": [2.0]},
+        schema={"security_id": pl.Int64, "ex_date": pl.Date, "factor": pl.Float64},
+    )
+    # raw dividend 4.0 on d2 (before the split) is 2.0 on the adjusted basis;
+    # one of 1.0 on d4 (after the split) is unchanged. (52 + 2 + 1) / 50 - 1
+    dv = divs([(1, 2, 4.0), (1, 4, 1.0)])
+    out = labels(split_panel(), dv, ALL, [d(0)], DAYS, H, split_factors=sf)
+    assert get(out, 0, 1)["fwd_ret"] == approx(55 / 50 - 1)
+    # without split factors the pre-split dividend is wrongly counted in full
+    wrong = labels(split_panel(), dv, ALL, [d(0)], DAYS, H)
+    assert get(wrong, 0, 1)["fwd_ret"] == approx(57 / 50 - 1)
+    # raw basis takes dividends as given and refuses split factors
+    raw = labels(split_panel(), dv, ALL, [d(0)], DAYS, H, price_basis="raw")
+    assert get(raw, 0, 1)["fwd_ret"] == approx(57 / 50 - 1)
+    with pytest.raises(ValueError, match="split_factors"):
+        labels(split_panel(), dv, ALL, [d(0)], DAYS, H, split_factors=sf, price_basis="raw")
+    with pytest.raises(ValueError, match="price_basis"):
+        labels(split_panel(), dv, ALL, [d(0)], DAYS, H, price_basis="x")
