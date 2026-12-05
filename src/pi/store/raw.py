@@ -71,6 +71,69 @@ SOURCES: dict[str, Source] = {
             "deliv_pct": pl.Float64(),
         },
     ),
+    # Track B2 (WP 2.1). NIFTY 500 only (a day's partition is replaced as a whole, so each
+    # index and each file type needs its own source). Multi-day downloads are split per day.
+    "nifty500_price": _src(
+        "nifty500_price",
+        {
+            "trade_date": pl.Date(),
+            "open": pl.Float64(),
+            "high": pl.Float64(),
+            "low": pl.Float64(),
+            "close": pl.Float64(),
+        },
+    ),
+    "nifty500_tri": _src("nifty500_tri", {"trade_date": pl.Date(), "tri": pl.Float64()}),
+    # Track C1 (WP 3.1). Kite Connect daily candles (no ISIN or series; map by symbol and
+    # date through refdata). Every row is stored with known_at_synthetic = true.
+    "kite_daily": _src(
+        "kite_daily",
+        {
+            "trade_date": pl.Date(),
+            "symbol": pl.String(),
+            "open": pl.Float64(),
+            "high": pl.Float64(),
+            "low": pl.Float64(),
+            "close": pl.Float64(),
+            "volume": pl.Int64(),
+        },
+    ),
+    # Track B3 (WP 1.6). A downloaded corporate-actions list, partitioned by the date the
+    # list was downloaded (list_date). Ratios are new:old shares for split/bonus/demerger
+    # (e.g. bonus 1:1 -> ratio_new 1, ratio_old 1; split 10->2 face value -> 5, 1).
+    "corp_actions": Source(
+        name="corp_actions",
+        partition_col="list_date",
+        columns={
+            "list_date": pl.Date(),
+            "symbol": pl.String(),
+            "series": pl.String(),
+            "purpose": pl.String(),  # the exchange's text, kept verbatim
+            # split | bonus | dividend | rights | buyback | demerger | other
+            "action_type": pl.String(),
+            "ex_date": pl.Date(),
+            "record_date": pl.Date(),
+            "ratio_new": pl.Int64(),
+            "ratio_old": pl.Int64(),
+            "amount": pl.Float64(),  # rupees per share for dividends; NULL otherwise
+        },
+    ),
+    # Track B4 (WP 1.12). Each surveillance list is its own source (a download is a full
+    # snapshot of that list), partitioned by list_date. stage uses the guard's canonical
+    # spelling (GSM-n, ESM-n, ASM-LT-n, ASM-ST-n).
+    **{
+        f"surveillance_{fw}": Source(
+            name=f"surveillance_{fw}",
+            partition_col="list_date",
+            columns={
+                "list_date": pl.Date(),
+                "symbol": pl.String(),
+                "isin": pl.String(),
+                "stage": pl.String(),
+            },
+        )
+        for fw in ("asm", "gsm", "esm")
+    },
 }
 
 

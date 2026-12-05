@@ -66,25 +66,37 @@ def process_inbox(
     for path in files:
         try:
             parsed = parse_file(path, min_rows)
-            version = store.write(
-                parsed.source,
-                parsed.trade_date,
-                parsed.frame,
-                source_file_sha=hashlib.sha256(parsed.content).hexdigest(),
-                ingested_at=now,
-            )
+            # A multi-day file (e.g. an index history download) yields one Parsed per day.
+            parts = parsed if isinstance(parsed, list) else [parsed]
+            if not parts:
+                raise ParseError("file contained no usable rows")
+            versions = [
+                store.write(
+                    part.source,
+                    part.trade_date,
+                    part.frame,
+                    source_file_sha=hashlib.sha256(part.content).hexdigest(),
+                    ingested_at=now,
+                )
+                for part in parts
+            ]
         except (ParseError, RawStoreError, OSError) as exc:
             dest = _move(path, data_dir / "quarantine")
             dest.with_name(dest.name + ".reason.txt").write_text(f"{type(exc).__name__}: {exc}\n")
             results.append(InboxResult(path.name, "quarantined", str(exc)))
             continue
-        d = parsed.trade_date
-        _move(path, data_dir / "processed" / f"{d.year:04d}" / f"{d.month:02d}")
-        if version is None:
+        last = max(p.trade_date for p in parts)
+        _move(path, data_dir / "processed" / f"{last.year:04d}" / f"{last.month:02d}")
+        span = parts[0].trade_date.isoformat()
+        if len(parts) > 1:
+            span = f"{min(p.trade_date for p in parts).isoformat()}..{last.isoformat()}"
+        stored = [v for v in versions if v is not None]
+        if not stored:
             results.append(
-                InboxResult(path.name, "duplicate", "already stored", parsed.fmt, d.isoformat())
+                InboxResult(path.name, "duplicate", "already stored", parts[0].fmt, span)
             )
         else:
-            detail = f"{parsed.source} v{version.ingest_seq}, {parsed.frame.height} rows"
-            results.append(InboxResult(path.name, "stored", detail, parsed.fmt, d.isoformat()))
+            rows = sum(p.frame.height for p in parts)
+            detail = f"{parts[0].source}: {len(stored)}/{len(parts)} day(s) new, {rows} rows"
+            results.append(InboxResult(path.name, "stored", detail, parts[0].fmt, span))
     return results

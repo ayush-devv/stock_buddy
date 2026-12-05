@@ -167,7 +167,8 @@ def test_a_corrected_file_becomes_a_new_version(tmp_path: Path) -> None:
     fixed = s.udiff(D).replace(b",104.0,104.0,", b",104.5,104.5,", 1)
     write(data / "inbox" / "bhav.csv", fixed)
     [r] = process_inbox(data, store, NOW, min_rows=1)
-    assert r.status == "stored" and "v2" in r.detail
+    assert r.status == "stored" and "1/1 day(s) new" in r.detail
+    assert len(store.versions("bhavcopy", D)) == 2
 
 
 # --------------------------------------------------------------------------- evening run
