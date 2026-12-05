@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pi.ingest.parsers import MIN_ROWS, ParseError, parse_file
-from pi.store.clock import require_aware
+from pi.store.clock import IST, require_aware
 from pi.store.raw import RawStore, RawStoreError
 
 
@@ -70,6 +70,11 @@ def process_inbox(
             parts = parsed if isinstance(parsed, list) else [parsed]
             if not parts:
                 raise ParseError("file contained no usable rows")
+            # A file dated after today would become 'known' before it exists: refuse it.
+            today = now.astimezone(IST).date()
+            future = sorted({p.trade_date for p in parts if p.trade_date > today})
+            if future:
+                raise ParseError(f"file is dated in the future ({future[0]}); check its date")
             versions = [
                 store.write(
                     part.source,

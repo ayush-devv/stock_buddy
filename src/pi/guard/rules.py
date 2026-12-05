@@ -30,7 +30,9 @@ _STRENGTH = {"block": 3, "needs_preclearance": 2, "warn": 1}
 _GSM = re.compile(r"^GSM-(\d+)$")
 # The only stage spellings accepted. WP 1.12 must map exchange labels onto these; anything
 # else raises, so a new format can never slip past the GSM buy block as a mere warning.
-STAGE = re.compile(r"^(GSM-[1-6]|ESM-[1-2]|ASM-LT-[1-4]|ASM-ST-[1-2])$")
+# GSM-0 is accepted (NSE's GSM framework may include a Stage 0); it can never block a buy,
+# because gsm_block_buy_from_stage is 2.
+STAGE = re.compile(r"^(GSM-[0-6]|ESM-[1-2]|ASM-LT-[1-4]|ASM-ST-[1-2])$")
 
 
 @dataclass(frozen=True)

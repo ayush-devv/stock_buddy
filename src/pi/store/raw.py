@@ -132,7 +132,9 @@ SOURCES: dict[str, Source] = {
                 "stage": pl.String(),
             },
         )
-        for fw in ("asm", "gsm", "esm")
+        # Long-term and short-term ASM may be published as separate downloads; each is its
+        # own source so dropping both on one day can't make one overwrite the other.
+        for fw in ("asm_lt", "asm_st", "gsm", "esm")
     },
 }
 

@@ -159,6 +159,13 @@ def test_the_same_file_again_is_a_duplicate_and_never_overwrites(tmp_path: Path)
     assert names == ["bhav.csv", "bhav.csv.zip", "bhav__1.csv"]
 
 
+def test_a_file_dated_in_the_future_is_quarantined(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    write(data / "inbox" / "bhav.csv", s.udiff(date(2026, 11, 23)))  # NOW is 20 Nov
+    [r] = process_inbox(data, RawStore(data / "raw"), NOW, min_rows=1)
+    assert r.status == "quarantined" and "future" in r.detail
+
+
 def test_a_corrected_file_becomes_a_new_version(tmp_path: Path) -> None:
     data = tmp_path / "data"
     store = RawStore(data / "raw")

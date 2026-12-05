@@ -217,6 +217,9 @@ class GateCriteria(_Strict):
     brier_skill_ci_lower_gt: float
     ci_level: float = Field(gt=0, lt=1)
     bootstrap: Literal["month_block"]
+    # Consecutive months per bootstrap block. 60-day labels on monthly books overlap the
+    # next ~2 months, so blocks must span >= ceil(60/21)+1 = 4 months (Track C review).
+    block_months: int = Field(default=4, ge=4)
     auc_gt: float = Field(ge=0.5)
     # "Significantly above 0.5" (§14.1): lower bound of the AUC CI, same bootstrap and level.
     auc_ci_lower_gt: float | None = Field(default=None, ge=0.5)
