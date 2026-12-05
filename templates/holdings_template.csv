@@ -1,0 +1,5 @@
+as_of,isin,symbol,qty,demat
+# One row per stock and demat, all with the same as_of (the date of the broker statement). YYYY-MM-DD.
+# Lines starting with # are ignored: delete these examples.
+# 2025-03-14,INE009A01021,INFY,6,groww
+# 2025-03-14,INE002A01018,RELIANCE,3,groww
