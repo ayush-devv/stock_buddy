@@ -7,7 +7,7 @@ from datetime import date
 import polars as pl
 import pytest
 
-from pi.store.adjust import adjust_prices
+from pi.store.adjust import adjust_prices, latest_actions
 
 D = date
 
@@ -116,3 +116,39 @@ def test_missing_or_zero_ratio_raises(kind: str, ratio: tuple[int | None, int | 
 
 def test_invalid_ratio_after_as_of_is_not_checked() -> None:
     adjust_prices(P, actions((1, EX, "split", None, None)), D(2026, 11, 22))
+
+
+def test_duplicate_split_rows_raise() -> None:
+    a = actions((1, EX, "split", 2, 1), (1, EX, "split", 2, 1))
+    with pytest.raises(ValueError, match="duplicate"):
+        adjust_prices(P, a, D(2026, 12, 1))
+
+
+def test_latest_actions_dedupes_snapshots_so_factor_is_two_not_four() -> None:
+    def row(ld: date, purpose: str, typ: str) -> dict[str, object]:
+        split = typ == "split"
+        return {
+            "list_date": ld, "symbol": "AAA", "series": "EQ", "purpose": purpose,
+            "action_type": typ, "ex_date": EX, "security_id": 1,
+            "ratio_new": 2 if split else None, "ratio_old": 1 if split else None,
+        }  # fmt: skip
+
+    snaps = pl.DataFrame(
+        [
+            row(D(2026, 11, 1), "Split 2:1", "split"),
+            row(D(2026, 11, 10), "Split 2:1", "split"),
+            row(D(2026, 11, 10), "Interim Rs 5", "dividend"),
+            row(D(2026, 11, 10), "Special Rs 5", "dividend"),
+        ],
+        schema_overrides={"ratio_new": pl.Int64, "ratio_old": pl.Int64},
+    )
+    latest = latest_actions(snaps)
+    assert latest.height == 3 and latest.filter(pl.col("action_type") == "split").height == 1
+    assert closes(adjust_prices(P, latest, D(2026, 12, 1))) == [500.0, 200.0]
+    with pytest.raises(ValueError, match="duplicate"):
+        adjust_prices(P, snaps, D(2026, 12, 1))
+
+
+def test_fractional_ratios() -> None:
+    out = adjust_prices(P, actions((1, EX, "split", 1, 10)), D(2026, 12, 1))
+    assert closes(out)[0] == pytest.approx(10000.0)

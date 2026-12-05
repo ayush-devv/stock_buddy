@@ -25,7 +25,7 @@ from pi.ingest.parsers import Parsed, ParseError, _text
 from pi.store.raw import SOURCES
 
 FMT = "surveillance_list"
-CANONICAL_STAGE = r"^(GSM-[1-6]|ESM-[1-2]|ASM-LT-[1-4]|ASM-ST-[1-2])$"
+CANONICAL_STAGE = r"^(GSM-[0-6]|ESM-[1-2]|ASM-LT-[1-4]|ASM-ST-[1-2])$"
 _CANON = re.compile(CANONICAL_STAGE)
 _ISIN = re.compile(r"^IN[A-Z0-9]{10}$")
 _ROMAN = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
@@ -49,7 +49,7 @@ _STAGE_COLUMNS: dict[str, tuple[str | None, str | None]] = {
 }
 _SYMBOL_COLUMNS = {"symbol", "security symbol", "scrip symbol", "nse symbol", "security"}
 _ISIN_COLUMNS = {"isin", "isin no", "isin number", "isin code"}
-_DATE_COLUMNS = {"date", "list date", "as on date", "effective date"}
+_DATE_COLUMNS = {"date", "list date", "as on date"}
 
 _MONTHS = {
     m: i
@@ -140,16 +140,23 @@ def _scan_label(label: str) -> tuple[set[str], str | None, list[str]]:
     return kinds, term, rest
 
 
-def _canonical_stage(label: str, kind: str, col_term: str | None) -> str:
+def _canonical_stage(
+    label: str, kind: str, col_term: str | None, fallback_term: str | None = None
+) -> str:
     kinds, label_term, rest = _scan_label(label)
     if kinds - {kind}:
         raise ParseError(f"stage label {label!r} names {sorted(kinds)}, but this is a {kind} list")
     if col_term and label_term and col_term != label_term:
         raise ParseError(f"stage label {label!r} contradicts its {col_term} column")
-    term = col_term or label_term
+    term = col_term or label_term or (fallback_term if kind == "asm" else None)
     if len(rest) != 1:
         raise ParseError(f"unmappable stage label {label!r}")
-    n = _ROMAN.get(rest[0]) or (int(rest[0]) if rest[0].isdigit() else 0)
+    if rest[0] in _ROMAN:
+        n = _ROMAN[rest[0]]
+    elif rest[0].isdigit():
+        n = int(rest[0])
+    else:
+        raise ParseError(f"unmappable stage label {label!r}")
     if kind == "asm":
         if term is None:
             raise ParseError(f"ASM stage label {label!r} does not say long-term or short-term")
@@ -163,8 +170,22 @@ def _canonical_stage(label: str, kind: str, col_term: str | None) -> str:
     return stage
 
 
+def _name_tokens(filename: str) -> set[str]:
+    """Whole alphabetic tokens of the filename ('GSM20112026.csv' -> gsm, csv)."""
+    return set(re.findall(r"[a-z]+", Path(filename).name.lower()))
+
+
+def _file_term(title: str, filename: str) -> str | None:
+    """ASM term from the title lines or the filename; raises if they conflict."""
+    from_title = _scan_label(title)[1]
+    from_name = _scan_label(" ".join(re.findall(r"[a-z]+", Path(filename).name.lower())))[1]
+    if from_title and from_name and from_title != from_name:
+        raise ParseError(f"title says {from_title} ASM but filename {filename!r} says {from_name}")
+    return from_title or from_name
+
+
 def _list_kind(evidence: set[str], filename: str) -> str:
-    named = {k for k in ("asm", "gsm", "esm") if k in Path(filename).name.lower()}
+    named = {k for k in ("asm", "gsm", "esm") if k in _name_tokens(filename)}
     if len(evidence) > 1:
         raise ParseError(f"ambiguous surveillance list: header/labels name {sorted(evidence)}")
     if evidence:
@@ -190,13 +211,10 @@ def _list_date(
         found: set[date] = set()
         for r in data:
             if col < len(r) and r[col]:
-                cell = _dates_in(r[col], compact=True)
-                if len(cell) != 1:
-                    raise ParseError(f"unreadable date {r[col]!r} in the date column")
-                found |= cell
-        if len(found) != 1:
-            raise ParseError(f"expected one list date in the date column, found {sorted(found)}")
-        return next(iter(found))
+                found |= _dates_in(r[col], compact=True)
+        if len(found) == 1:
+            return next(iter(found))
+        # none or several (e.g. per-row inclusion dates): not the list date; fall back
     pre = _dates_in("\n".join(",".join(r) for r in rows[:header]))
     if len(pre) > 1:
         raise ParseError(f"several dates in the file header: {sorted(pre)}")
@@ -211,7 +229,8 @@ def _list_date(
     return next(iter(name))
 
 
-def parse(content: bytes, filename: str) -> Parsed:
+def parse(content: bytes, filename: str) -> Parsed | list[Parsed]:
+    """One `Parsed`, or one per source when an ASM file holds both long- and short-term rows."""
     rows = _rows(_text(content))
     h = _find_header(rows)
     if h is None:
@@ -242,6 +261,9 @@ def parse(content: bytes, filename: str) -> Parsed:
                 evidence |= _scan_label(cell(r, i))[0]
     kind = _list_kind(evidence, filename)
     list_date = _list_date(rows, h, date_i, data, filename)
+    fallback = (
+        _file_term("\n".join(" ".join(r) for r in rows[:h]), filename) if kind == "asm" else None
+    )
 
     out: dict[tuple[str, str], str | None] = {}
     for r in data:
@@ -257,21 +279,31 @@ def parse(content: bytes, filename: str) -> Parsed:
         if not labels:
             raise ParseError(f"surveillance list: {symbol} has no stage")
         for label, term in labels:
-            stage = _canonical_stage(label, kind, term)
+            stage = _canonical_stage(label, kind, term, fallback)
             if (symbol, stage) in out:
                 raise ParseError(f"surveillance list: duplicate ({symbol}, {stage})")
             out[(symbol, stage)] = isin or None
     if not out:
         raise ParseError("surveillance list: no data rows")
 
+    def build(source: str, keys: list[tuple[str, str]]) -> Parsed:
+        frame = pl.DataFrame(
+            {
+                "list_date": [list_date] * len(keys),
+                "symbol": [sym for sym, _ in keys],
+                "isin": [out[k] for k in keys],
+                "stage": [st for _, st in keys],
+            },
+            schema=SOURCES[source].columns,
+        )
+        return Parsed(source, FMT, list_date, frame, content)
+
     keys = sorted(out)
-    frame = pl.DataFrame(
-        {
-            "list_date": [list_date] * len(keys),
-            "symbol": [s for s, _ in keys],
-            "isin": [out[k] for k in keys],
-            "stage": [st for _, st in keys],
-        },
-        schema=SOURCES[f"surveillance_{kind}"].columns,
-    )
-    return Parsed(f"surveillance_{kind}", FMT, list_date, frame, content)
+    if kind != "asm":
+        return build(f"surveillance_{kind}", keys)
+    parts = [
+        build(f"surveillance_asm_{t.lower()}", [k for k in keys if k[1].startswith(f"ASM-{t}-")])
+        for t in ("LT", "ST")
+        if any(k[1].startswith(f"ASM-{t}-") for k in keys)
+    ]
+    return parts[0] if len(parts) == 1 else parts

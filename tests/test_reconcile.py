@@ -87,3 +87,9 @@ def test_mixed_as_of_raises():
     book = build([buy(D1, D2)], TAX)
     with pytest.raises(ValueError, match="as of"):
         reconcile(book, [h(A, 10, D3), h(B, 1, D4)], D3)
+
+
+def test_book_with_trade_after_as_of_raises():
+    book = build([buy(D1, D2), buy(D4, date(2025, 3, 7))], TAX)
+    with pytest.raises(ValueError, match="after"):
+        reconcile(book, [h(A, 10, D3)], D3)

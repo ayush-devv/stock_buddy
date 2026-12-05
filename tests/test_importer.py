@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TAX = load_all(ROOT / "config").tax
 INFY, RIL = "INE009A01021", "INE002A01018"
 IDS = {INFY: 1, RIL: 2}
-HDR = "trade_date,symbol,isin,side,qty,price,charges,stt,dp_charge,demat,credit_date\n"
+HDR = "trade_date,symbol,isin,side,qty,price,charges_ex_stt,stt,dp_charge,demat,credit_date\n"
 NO_HOLIDAYS: frozenset[date] = frozenset()
 
 
@@ -32,7 +32,7 @@ def trades(rows: str, holidays: frozenset[date] = NO_HOLIDAYS):
 
 def uncommented(path: Path) -> str:
     """The template with its example rows switched on."""
-    return re.sub(r"^# (?=\d{4}-)", "", path.read_text(), flags=re.M)
+    return re.sub(r"^# (?=\d{4}-|INE)", "", path.read_text(), flags=re.M)
 
 
 def test_trades_template_examples_parse():
@@ -108,7 +108,7 @@ def test_errors_name_their_line():
     bad(f"2025-03-04,INFY,{INFY},SELL,1,0,0,0,0,groww,\n", 2, "price")
     bad(f"2025-03-04,INFY,{INFY},SELL,1,abc,0,0,0,groww,\n", 2, "price")
     bad(f"2025-03-04,INFY,{INFY},SELL,1,NaN,0,0,0,groww,\n", 2, "price")
-    bad(f"2025-03-04,INFY,{INFY},BUY,1,100,-1,0,0,groww,\n", 2, "charges")
+    bad(f"2025-03-04,INFY,{INFY},BUY,1,100,-1,0,0,groww,\n", 2, "charges_ex_stt")
     bad(f"04/03/2025,INFY,{INFY},BUY,1,100,0,0,0,groww,\n", 2, "trade_date")
     bad(f"2025-03-04,INFY,{INFY},BUY,1,100,0,0,0,groww,2025-03-03\n", 2, "before trade_date")
     bad(f"2025-03-04,INFY,{INFY},BUY,1,100,0,0,0,groww,soon\n", 2, "credit_date")
@@ -132,7 +132,7 @@ def test_missing_and_unknown_columns():
 
 
 def test_credit_date_column_is_optional():
-    hdr = "trade_date,symbol,isin,side,qty,price,charges,stt,dp_charge,demat\n"
+    hdr = "trade_date,symbol,isin,side,qty,price,charges_ex_stt,stt,dp_charge,demat\n"
     (b,) = load_trades(hdr + f"2025-03-04,INFY,{INFY},BUY,1,100,0,0,0,groww\n", lookup, NO_HOLIDAYS)
     assert b.credit_date == date(2025, 3, 5)
 
@@ -182,3 +182,50 @@ def test_load_opening():
         load_opening(hdr + f"{INFY},groww,7,-1,2023-01-02,2023-01-03\n", lookup)
     with pytest.raises(TradeImportError, match=r"line 2\b.*unknown ISIN"):
         load_opening(hdr + "INE999Z01099,groww,7,1,2023-01-02,2023-01-03\n", lookup)
+
+
+def test_t_plus_2_before_27_jan_2023_and_t_plus_1_from_it():
+    row = f"{{}},INFY,{INFY},BUY,1,100,0,0,0,groww,\n"
+    (a,) = trades(row.format("2023-01-25"))  # Wednesday, T+2
+    assert a.credit_date == date(2023, 1, 27)
+    (b,) = trades(row.format("2023-01-26"))  # Thursday, last T+2 day: Friday is T+1 away
+    assert b.credit_date == date(2023, 1, 30)  # Fri, Mon
+    (c,) = trades(row.format("2023-01-27"))  # Friday, first T+1 day
+    assert c.credit_date == date(2023, 1, 30)
+    (d,) = trades(row.format("2023-01-30"))
+    assert d.credit_date == date(2023, 1, 31)
+
+
+def test_t_plus_2_skips_holiday():
+    hol = frozenset({date(2022, 8, 11)})
+    (b,) = trades(f"2022-08-10,INFY,{INFY},BUY,1,100,0,0,0,groww,\n", hol)  # Wed, Thu off
+    assert b.credit_date == date(2022, 8, 15)  # Fri 12, Mon 15
+
+
+def test_stt_is_required_and_not_blank():
+    bad(f"2025-03-04,INFY,{INFY},BUY,1,100,0,,0,groww,\n", 2, "stt")
+    bad(f"2025-03-04,INFY,{INFY},BUY,1,100,,0,0,groww,\n", 2, "charges_ex_stt")
+    with pytest.raises(TradeImportError, match="missing required column.*stt"):
+        load_trades(
+            "trade_date,symbol,isin,side,qty,price,charges,dp_charge,demat\n", lookup, NO_HOLIDAYS
+        )
+    with pytest.raises(TradeImportError, match="missing required column.*charges_ex_stt"):
+        load_trades(HDR.replace("charges_ex_stt", "charges"), lookup, NO_HOLIDAYS)
+
+
+def test_no_silent_data_loss():
+    bad(f"2025-03-04,INFY,{INFY},BUY,1,100,0,0,5,groww,\n", 2, "dp_charge")
+    bad(f"2025-03-04,INFY,{INFY},SELL,1,100,0,0,0,groww,2025-03-05\n", 2, "credit_date")
+
+
+def test_long_holiday_run_raises_with_line():
+    hol = frozenset(date(2025, 3, 5) + __import__("datetime").timedelta(days=i) for i in range(70))
+    with pytest.raises(TradeImportError, match=r"line 2\b.*no trading day"):
+        trades(f"2025-03-04,INFY,{INFY},BUY,1,100,0,0,0,groww,\n", hol)
+
+
+def test_opening_template_examples_parse():
+    got = load_opening(uncommented(ROOT / "templates/opening_template.csv"), lookup)
+    assert got[0] == Opening(1, "groww", 7, D("10500.55"), date(2023, 1, 2), date(2023, 1, 3))
+    assert len(got) == 2
+    assert load_opening(ROOT / "templates/opening_template.csv", lookup) == []

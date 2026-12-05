@@ -1,7 +1,10 @@
-trade_date,symbol,isin,side,qty,price,charges,stt,dp_charge,demat,credit_date
+trade_date,symbol,isin,side,qty,price,charges_ex_stt,stt,dp_charge,demat,credit_date
 # Dates are YYYY-MM-DD. side is BUY or SELL. Money is plain decimal strings (no commas, no currency symbol).
-# charges = brokerage + exchange and SEBI fees + stamp duty + GST, and must EXCLUDE STT (STT goes in stt).
-# dp_charge goes on exactly ONE sell row per stock, demat and day. credit_date is optional (BUY only;
-# blank means the next trading day, T+1). Lines starting with # are ignored: delete these examples.
+# charges_ex_stt = brokerage + exchange and SEBI fees + stamp duty + GST, EXCLUDING STT.
+# STT goes ONLY in stt (required, never blank; write 0 only if the contract note shows none).
+# Never paste a broker's total charges into charges_ex_stt: that would put STT into your cost.
+# dp_charge goes on exactly ONE SELL row per stock, demat and day; a BUY with dp_charge is rejected.
+# credit_date is optional and BUY only (rejected on SELL). Blank means settlement: T+1 trading day
+# from 2023-01-27, T+2 before that.
 # 2025-03-03,INFY,INE009A01021,BUY,10,1523.50,7.46,15.24,0,groww,
 # 2025-03-10,INFY,INE009A01021,SELL,4,1610.25,6.93,6.44,17.70,groww,

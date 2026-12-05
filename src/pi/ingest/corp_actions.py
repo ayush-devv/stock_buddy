@@ -40,10 +40,10 @@ class ActionPart:
 _SEPARATOR = re.compile(r"\s+and\s+|\s*&\s*|\s*/(?!\s*-)\s*", re.IGNORECASE)
 _NUM = r"(\d+(?:\.\d+)?)"
 _CUR = r"(?:rs\.?|re\.?|inr|₹)"
-_SPLIT = re.compile(r"split|sub[\s-]*division|sub[\s-]*divide", re.IGNORECASE)
+_SPLIT = re.compile(r"split|sub[\s-]*division|sub[\s-]*divide|consolidation", re.IGNORECASE)
 _FACE_VALUES = re.compile(rf"from\s+{_CUR}?\s*{_NUM}\D*?to\s+{_CUR}?\s*{_NUM}", re.IGNORECASE)
 _BONUS = re.compile(r"bonus\D*?(\d+)\s*:\s*(\d+)", re.IGNORECASE)
-_AMOUNT = re.compile(rf"{_CUR}\s*{_NUM}", re.IGNORECASE)
+_AMOUNT = re.compile(rf"{_CUR}\s*-?\s*{_NUM}", re.IGNORECASE)
 
 
 def _split_part(segment: str) -> ActionPart:
@@ -51,12 +51,10 @@ def _split_part(segment: str) -> ActionPart:
     if not m:
         return ActionPart("other")  # a split with no readable face values: never guess
     old_fv, new_fv = Fraction(m.group(1)), Fraction(m.group(2))
-    if old_fv <= 0 or new_fv <= 0:
-        raise ParseError(f"split with non-positive face value: {segment!r}")
-    ratio = old_fv / new_fv
-    if ratio.denominator != 1 or ratio == 1:
-        raise ParseError(f"split with non-integer or unit ratio {ratio}: {segment!r}")
-    return ActionPart("split", ratio.numerator, 1)
+    if old_fv <= 0 or new_fv <= 0 or old_fv == new_fv:
+        return ActionPart("other")
+    ratio = old_fv / new_fv  # new shares per old share; < 1 for a consolidation
+    return ActionPart("split", ratio.numerator, ratio.denominator)
 
 
 def _bonus_part(segment: str) -> ActionPart:
@@ -106,11 +104,16 @@ def detect(first_line: str, head: str) -> bool:
 
 
 def _list_date(filename: str) -> date:
-    m = re.search(r"(\d{2})-(\d{2})-(\d{4})", filename)
-    if not m:
+    found = re.findall(r"(\d{2})-(\d{2})-(\d{4})", filename)
+    if not found:
         raise ParseError(f"{FMT}: no dd-mm-yyyy list date in filename {filename!r}")
+    if len(found) > 1 and not (
+        len(found) == 2 and re.search(r"\d{4}\s*[-_ ]*to[-_ ]*\s*\d{2}-", filename, re.IGNORECASE)
+    ):
+        raise ParseError(f"{FMT}: ambiguous list date in filename {filename!r}")
+    d, m, y = found[-1]  # a range export "A-to-B" is listed as of its end date
     try:
-        return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        return date(int(y), int(m), int(d))
     except ValueError as exc:
         raise ParseError(f"{FMT}: bad list date in filename {filename!r}") from exc
 
