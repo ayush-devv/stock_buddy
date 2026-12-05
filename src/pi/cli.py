@@ -294,6 +294,10 @@ def seal_lockbox_cmd(
 
 
 NOT_WIRED = "lockbox metric computation is wired in a later work package"
+# run_gate_once burns the seal BEFORE it computes. Until real lockbox metrics exist, any run
+# could only waste the one look, so the command refuses unconditionally. There is no
+# override flag on purpose. Flip this only together with a real compute_lockbox_metrics.
+COMPUTE_WIRED = False
 
 
 def compute_lockbox_metrics(path: Path) -> dict[str, float]:
@@ -303,23 +307,15 @@ def compute_lockbox_metrics(path: Path) -> dict[str, float]:
 @gate_app.command("evaluate")
 def gate_evaluate(
     trial: str = typer.Option(..., "--trial", help="Trial id of the finished walk-forward run."),
-    not_wired_ok: bool = typer.Option(
-        False,
-        "--i-understand-compute-is-not-wired",
-        help="Run anyway although lockbox metrics are not implemented: the look is burned.",
-    ),
 ) -> None:
     """Look at the lockbox exactly once and record the verdict. For the user only."""
     from pi.research import gate  # noqa: PLC0415
     from pi.research.harness import ResearchNotReady  # noqa: PLC0415
 
-    # run_gate_once burns the seal BEFORE it computes, so with compute unwired a run could
-    # only waste the lockbox: refuse before anything is touched.
-    if not not_wired_ok:
+    if not COMPUTE_WIRED:
         typer.echo(f"pi gate: refused: {NOT_WIRED}. Nothing was burned.", err=True)
         raise typer.Exit(code=1)
     typer.echo("This reads the lockbox ONCE. It burns the lockbox forever, whatever the result.")
-    typer.echo(f"warning: {NOT_WIRED}: this run will record a FAILED verdict.")
     if not typer.confirm("Burn the lockbox now?", default=False):
         typer.echo("aborted; nothing was burned")
         raise typer.Exit(code=1)

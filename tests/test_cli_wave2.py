@@ -116,7 +116,11 @@ def test_seal_lockbox_failure_exits_1(home: Path, monkeypatch: pytest.MonkeyPatc
 # --------------------------------------------------------------------------- gate
 
 GATE = ["gate", "evaluate", "--trial", "T1"]
-FLAG = "--i-understand-compute-is-not-wired"
+
+
+def _wired(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate a future where real lockbox metrics exist (the only way past the refusal)."""
+    monkeypatch.setattr(cli, "COMPUTE_WIRED", True)
 
 
 def _spy_gate(monkeypatch: pytest.MonkeyPatch) -> list:
@@ -140,23 +144,31 @@ def test_gate_refuses_up_front_while_compute_is_unwired(
     assert "Nothing was burned" in result.output
 
 
+def test_there_is_no_override_flag(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _spy_gate(monkeypatch)
+    result = runner.invoke(app, [*GATE, "--i-understand-compute-is-not-wired"], input="y\n")
+    assert result.exit_code != 0 and calls == []
+
+
 def test_gate_requires_confirmation_and_aborts_on_no(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _wired(monkeypatch)
     calls = _spy_gate(monkeypatch)
-    result = runner.invoke(app, [*GATE, FLAG], input="n\n")
+    result = runner.invoke(app, GATE, input="n\n")
     assert result.exit_code == 1 and calls == []
     assert "burns the lockbox forever" in result.output
     assert "nothing was burned" in result.output
-    assert runner.invoke(app, [*GATE, FLAG]).exit_code == 1  # no input: default is No
+    assert runner.invoke(app, GATE).exit_code == 1  # no input: default is No
     assert calls == []
 
 
 def test_gate_with_yes_runs_once_and_prints_the_verdict(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _wired(monkeypatch)
     calls = _spy_gate(monkeypatch)
-    result = runner.invoke(app, [*GATE, FLAG], input="y\n")
+    result = runner.invoke(app, GATE, input="y\n")
     assert result.exit_code == 0, result.output
     assert [c[0] for c in calls] == ["T1"]
     assert "verdict: FAILED" in result.output and "auc too low" in result.output
@@ -173,8 +185,9 @@ def test_gate_not_ready_exits_1(home: Path, monkeypatch: pytest.MonkeyPatch) -> 
     def fail(*a, **k):
         raise ResearchNotReady("unknown trial 'T1'")
 
+    _wired(monkeypatch)
     monkeypatch.setattr(gate, "run_gate_once", fail)
-    result = runner.invoke(app, [*GATE, FLAG], input="y\n")
+    result = runner.invoke(app, GATE, input="y\n")
     assert result.exit_code == 1 and "unknown trial" in result.output
 
 
