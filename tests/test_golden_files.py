@@ -25,12 +25,18 @@ NSE_FILES = sorted(
 @pytest.mark.skipif(not NSE_FILES, reason="no real NSE files in tests/fixtures/ yet")
 @pytest.mark.parametrize("path", NSE_FILES, ids=[f.name for f in NSE_FILES])
 def test_real_nse_file_parses(path: Path) -> None:
-    parsed = parse_file(path)  # real 1,000-row floor
-    df = parsed.frame
-    assert df.height >= 1000
-    if parsed.source == "bhavcopy":
-        assert df["isin"].str.len_chars().eq(12).all(), "ISINs should be 12 characters"
-        assert df["series"].is_in(["EQ"]).any(), "a full bhavcopy has EQ rows"
-        assert (df.filter(df["volume"] > 0)["close"] > 0).all()
-    else:
-        assert (df["deliv_qty"] <= df["traded_qty"]).all()
+    result = parse_file(path)  # real 1,000-row floor for daily exchange files
+    parts = result if isinstance(result, list) else [result]
+    assert parts, "no rows parsed"
+    for parsed in parts:
+        df = parsed.frame
+        if parsed.source == "bhavcopy":
+            assert df.height >= 1000
+            assert df["isin"].str.len_chars().eq(12).all(), "ISINs should be 12 characters"
+            assert df["series"].is_in(["EQ"]).any(), "a full bhavcopy has EQ rows"
+            assert (df.filter(df["volume"] > 0)["close"] > 0).all()
+        elif parsed.source == "delivery":
+            assert df.height >= 1000
+            assert (df["deliv_qty"] <= df["traded_qty"]).all()
+        else:  # index history, corporate actions, surveillance lists
+            assert df.height >= 1

@@ -241,8 +241,14 @@ def parse_mto(content: bytes, min_rows: int = MIN_ROWS) -> Parsed:
 # --------------------------------------------------------------------------- detection
 
 
-def parse_file(path: Path, min_rows: int = MIN_ROWS) -> Parsed:
-    """Detect the format from the file's contents (never trust the name alone) and parse."""
+def parse_file(path: Path, min_rows: int = MIN_ROWS) -> Parsed | list[Parsed]:
+    """Detect the format from the file's contents (never trust the name alone) and parse.
+
+    The daily exchange files are checked first; then the Track B readers (NIFTY 500 index
+    history, corporate actions, surveillance lists), each with its own `detect`. Exactly
+    one reader may claim a file: two claims is an error, not a guess."""
+    from pi.ingest import corp_actions, index_files, surveillance_files  # avoid import cycle
+
     content = read_bytes(path)
     head = _text(content[:4096])
     first = head.splitlines()[0] if head.strip() else ""
@@ -252,4 +258,10 @@ def parse_file(path: Path, min_rows: int = MIN_ROWS) -> Parsed:
         return parse_legacy(content, min_rows)
     if "Security Wise Delivery Position" in head or _MTO_HEADER_DATE.search(head):
         return parse_mto(content, min_rows)
+    claims = [m for m in (index_files, corp_actions, surveillance_files) if m.detect(first, head)]
+    if len(claims) > 1:
+        names = [m.__name__.rsplit(".", 1)[-1] for m in claims]
+        raise ParseError(f"file matches more than one format {names}; rename or check it")
+    if claims:
+        return claims[0].parse(content, path.name)
     raise ParseError(f"unrecognised file format (first line: {first[:120]!r})")
