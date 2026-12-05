@@ -12,6 +12,7 @@ Exit codes: 0 ok, 1 failed, 3 paused (missing data). The heartbeat (WP 1.5) ping
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -24,8 +25,10 @@ from uuid import uuid4
 
 import duckdb
 
+from pi import portfolio_run
 from pi.alerts import run_alerts
 from pi.config import load_all
+from pi.evaluate import alert_scoring
 from pi.ingest.inbox import process_inbox
 from pi.ingest.parsers import MIN_ROWS
 from pi.refdata import securities
@@ -218,6 +221,8 @@ def run(
             db.migrate(con, "core", db.CORE_MIGRATIONS, now)
             db.migrate(con, "refdata", securities.MIGRATIONS, now)
             db.migrate(con, "alerts", run_alerts.MIGRATIONS, now)
+            db.migrate(con, "scoring", alert_scoring.MIGRATIONS, now)
+            db.migrate(con, "reports", portfolio_run.MIGRATIONS, now)
             run_id = uuid4().hex
             inbox = process_inbox(paths.data_dir, store, now, min_rows)
             if inbox:
@@ -239,6 +244,8 @@ def run(
                 bad = run_alerts.AlertMessage("red", "DATA_INVALID")
                 run_alerts.fire(con, bad, notifier, now)
             result.ingested = [r for r in inbox if r.status != "quarantined"]
+            if result.status in ("ok", "noop", "paused_missing"):
+                _portfolio(con, paths.root, store, cfg, now, notifier, run_id)
             result.streak = _summarise(con, store, holidays, present, now)
             db.set_state(con, "last_run_status", result.status, now)
             db.set_state(con, "last_run_at", now.isoformat(), now)
@@ -247,6 +254,15 @@ def run(
             con.close()
         db.export_snapshot(paths.db_path, paths.snapshot_path)
     return result
+
+
+def _portfolio(con, root: Path, store, cfg, now, notifier, run_id: str) -> None:
+    """The portfolio step (WP W2a). It must never change the core run's status or exit code."""
+    try:
+        portfolio_run.run_portfolio(con, root, store, cfg, now, notifier)
+    except Exception as exc:
+        with contextlib.suppress(Exception):  # logging is best effort here
+            _log(con, run_id, None, "portfolio:crashed", now, {"error": repr(exc)})
 
 
 def _pending(
