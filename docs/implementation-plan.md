@@ -308,6 +308,31 @@ These are built in parallel by three coding agents, each in its own git worktree
 
 **Acceptance:** all three are merged, the reviewer's must-fix items are fixed, the full suite and the lint and contract checks are green, and the result is pushed to `main`.
 
+**Status, 2026-12-06: ✅ done.** Three coding agents built A1, A2 and A3 in parallel. An independent reviewer checked them; it hand-verified the values and stress-tested min-variance on 1,677 cases with zero failures. The same agents then applied its fixes. 414 tests pass and the 3 import contracts hold.
+- **A1** `pi.analytics.factors`:
+  - robust z-scores, with a fallback to mean absolute deviation when MAD is 0;
+  - exposure renormalised over holdings that have data, with a coverage flag;
+  - an equal-weight benchmark as a stand-in until WP 2.1;
+  - a bad price series is reported, not fatal.
+- **A2** `pi.analytics.weighting`:
+  - inverse-vol, ERC (cyclical coordinate descent) and capped min-variance (SLSQP);
+  - `CapInfeasible` for fewer than 3 holdings at the 0.40 cap;
+  - an `exceeds_cap` flag for the uncapped methods;
+  - one Ledoit-Wolf fit per suggestion;
+  - advisory only.
+- **A3** `pi.evaluate.alert_scoring`:
+  - next-open entry, IST date, non-finite or ≤0 opens left unresolved;
+  - idempotent, written in one transaction;
+  - `entry_dates` shows the effective sample;
+  - `pending_overdue` lists suspended or stuck alerts.
+- **Must-fix items found in review, now fixed:**
+  - NaN opens were stored permanently;
+  - the corporate-action adjustment basis wasn't stated.
+- **Follow-ups (not blocking):**
+  - wire A1, A2 and A3 into `pi run` and the dashboard, once real holdings and prices exist (B6);
+  - add a peer **base rate** to alert precision, because most single stocks lag the index, so a precision of 0.5 isn't neutral;
+  - resolve suspended and delisted stocks with the §8 delisting rule.
+
 ## 8. Phase 3: research (about 95 h). Needs the Kite backfill, which is approved. It can overlap with Phase 2.
 
 **WP 3.5 status, 2026-11-23: harness built, and inactive by design** (`pi.research.harness`, `loader`, `splits`, `lockbox`).

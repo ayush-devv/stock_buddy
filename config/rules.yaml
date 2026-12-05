@@ -19,7 +19,8 @@ factors:
 
 weighting:
   # Risk-based weighting suggestions (Track A2). Advisory only; never orders.
-  max_weight: 0.40               # no single holding above this in a suggested portfolio
+  max_weight: 0.40               # cap for the min-variance method (needs >= 3 holdings); erc and
+                                 # inverse-vol are uncapped but flag any holding above it
   min_history_days: 120          # aligned daily returns needed before suggesting weights
 
 scoring:

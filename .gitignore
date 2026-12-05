@@ -10,6 +10,7 @@ tests/fixtures/private/
 .env
 .env.*
 .claude/settings.local.json
+.claude/worktrees/
 
 # Python tooling
 .venv/
