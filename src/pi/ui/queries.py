@@ -109,6 +109,24 @@ def shadow_counts(con: duckdb.DuckDBPyConnection) -> dict[str, int]:
     return {r[0]: int(r[1]) for r in rows}
 
 
+def latest_report(con: duckdb.DuckDBPyConnection, kind: str) -> dict | None:
+    """Newest `reports` row of this kind as {"asof": date, "payload": parsed JSON}, or None
+    when the table (written by portfolio_run) or the kind does not exist yet."""
+    if not _has_table(con, "reports"):
+        return None
+    row = con.execute(
+        "SELECT asof_date, payload_json FROM reports WHERE kind = ? "
+        "ORDER BY asof_date DESC LIMIT 1",
+        [kind],
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        return {"asof": row[0], "payload": json.loads(row[1])}
+    except (TypeError, ValueError):
+        return None
+
+
 def refdata_issues(con: duckdb.DuckDBPyConnection) -> list[dict]:
     if not _has_table(con, "refdata_issues"):
         return []

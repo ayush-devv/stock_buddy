@@ -25,9 +25,30 @@ if con is None:
     st.info("No data yet. Run `pi run` (or install the 19:00 schedule) to create the snapshot.")
     st.stop()
 
+
+def report(kind: str) -> dict | None:
+    """The kind's latest report; shows 'No data yet' and returns None when missing."""
+    r = q.latest_report(con, kind)
+    if r is None:
+        st.info(f"No data yet: no {kind} report.")
+    else:
+        st.caption(f"as of {r['asof']}")
+    return r
+
+
 try:
-    status_tab, alerts_tab, data_tab, holdings_tab = st.tabs(
-        ["Status", "Alerts", "Data issues", "Holdings & tax"]
+    tab_names = [
+        "Status",
+        "Alerts",
+        "Data issues",
+        "Holdings & tax",
+        "Risk & factors",
+        "Weighting (advisory)",
+        "Reconciliation",
+        "Alert precision",
+    ]
+    status_tab, alerts_tab, data_tab, holdings_tab, risk_tab, weight_tab, recon_tab, prec_tab = (
+        st.tabs(tab_names)
     )
 
     with status_tab:
@@ -73,9 +94,88 @@ try:
             st.dataframe(issues, hide_index=True, width="stretch")
 
     with holdings_tab:
-        st.info(
-            "Holdings, risk and tax lots appear once your Groww statements are imported "
-            "(work package 1.7). The engines behind them are already built."
-        )
+        holdings = report("holdings")
+        if holdings is not None:
+            st.subheader("Holdings")
+            st.dataframe(holdings["payload"], hide_index=True, width="stretch")
+        tax = report("tax")
+        if tax is not None:
+            st.subheader("Tax summary")
+            st.dataframe(
+                [{"item": k, "value": str(v)} for k, v in tax["payload"].items()],
+                hide_index=True,
+            )
+
+    with risk_tab:
+        risk = report("risk")
+        if risk is not None:
+            p = risk["payload"]
+            st.metric("Portfolio volatility (annualised)", f"{p.get('vol', 0):.1%}")
+            st.subheader("Risk contributions")
+            st.dataframe(
+                [{"security": k, "contribution": v} for k, v in p.get("contribution", {}).items()],
+                hide_index=True,
+            )
+            if p.get("concentration"):
+                st.json(p["concentration"])
+        factors = report("factors")
+        if factors is not None:
+            st.subheader("Factor exposures")
+            st.dataframe(
+                [
+                    {
+                        "factor": k,
+                        "portfolio": v.get("portfolio"),
+                        "benchmark": v.get("benchmark"),
+                        "active": v.get("active"),
+                        "coverage": v.get("coverage"),
+                        "flag": "LOW COVERAGE" if v.get("flagged") else "",
+                    }
+                    for k, v in factors["payload"].items()
+                ],
+                hide_index=True,
+            )
+
+    with weight_tab:
+        weighting = report("weighting")
+        if weighting is not None:
+            p = weighting["payload"]
+            if "skipped" in p:
+                st.info(f"Skipped: {p['skipped']}")
+            else:
+                st.write(f"Method: {p.get('method', '-')}")
+                st.dataframe(
+                    [
+                        {
+                            "security": r.get("sid"),
+                            "current weight": r.get("current_w"),
+                            "target weight": r.get("target_w"),
+                            "difference (INR)": r.get("diff_inr"),
+                            "actionable": bool(r.get("actionable")),
+                            "exceeds cap": bool(r.get("exceeds_cap")),
+                        }
+                        for r in p.get("rows", [])
+                    ],
+                    hide_index=True,
+                )
+                if p.get("note"):
+                    st.write(p["note"])
+        st.caption("advisory only; cost, tax and guard checks apply before any action")
+
+    with recon_tab:
+        recon = report("reconcile")
+        if recon is not None:
+            mism = recon["payload"].get("mismatches", [])
+            if mism:
+                st.error(f"{len(mism)} mismatch(es) against the broker as of {recon['asof']}")
+                st.dataframe(mism, hide_index=True, width="stretch")
+            else:
+                st.success("matches broker")
+
+    with prec_tab:
+        precision = report("alert_precision")
+        if precision is not None:
+            st.dataframe(precision["payload"], hide_index=True, width="stretch")
+        st.caption("Precision has no base rate yet: read it as a count, not a hit rate.")
 finally:
     con.close()

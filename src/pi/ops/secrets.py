@@ -18,6 +18,8 @@ KNOWN: dict[str, str] = {
     "telegram_bot_token": "Telegram bot token from @BotFather",
     "telegram_chat_id": "your Telegram chat id (the bot messages only you)",
     "heartbeat_url": "ping URL from your heartbeat monitor (for example healthchecks.io)",
+    "kite_api_key": "Kite Connect API key (backfill only)",
+    "kite_access_token": "Kite Connect access token (expires daily; backfill only)",
 }
 
 

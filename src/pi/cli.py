@@ -2,6 +2,8 @@
 
 pi status | pi run [--date D] | pi ui | pi notify-test
 pi secret status|set|delete NAME | pi schedule show|install|uninstall
+pi backfill --symbols F --from D --to D | pi seal-lockbox [--force]
+pi gate (user only) | pi ledger check
 """
 
 from __future__ import annotations
@@ -9,9 +11,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
+from pathlib import Path
+from typing import Annotated
 
 import typer
 
@@ -20,10 +25,15 @@ from pi.alerts.telegram import AlertMessage, TelegramNotifier
 from pi.config import CONFIG_FILES, ConfigError, load_one, project_root
 from pi.ops import heartbeat, launchd, secrets
 from pi.store import db
+from pi.store.clock import IST
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 secret_app = typer.Typer(no_args_is_help=True, help="Secrets in the macOS Keychain.")
 schedule_app = typer.Typer(no_args_is_help=True, help="The 19:00 launchd LaunchAgent.")
+gate_app = typer.Typer(no_args_is_help=True, help="The one-shot model gate (user only).")
+ledger_app = typer.Typer(no_args_is_help=True, help="Ledger CSV files.")
+app.add_typer(gate_app, name="gate")
+app.add_typer(ledger_app, name="ledger")
 app.add_typer(secret_app, name="secret")
 app.add_typer(schedule_app, name="schedule")
 
@@ -189,6 +199,186 @@ def notify_test() -> None:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
     typer.echo("sent: 🟡 TEST")
+
+
+# --------------------------------------------------------------------------- research
+
+
+def _now() -> datetime:
+    return datetime.now(IST)
+
+
+def _parse_date(value: str, hint: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise typer.BadParameter("expected YYYY-MM-DD", param_hint=hint) from exc
+
+
+def read_symbols(path: Path) -> list[str]:
+    """One symbol per line; blank lines and `#` comments (whole-line or trailing) ignored."""
+    seen: dict[str, None] = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        sym = line.split("#", 1)[0].strip().upper()
+        if sym:
+            seen[sym] = None
+    return list(seen)
+
+
+@app.command()
+def backfill(
+    symbols: Annotated[Path, typer.Option("--symbols", help="One symbol per line.")],
+    start: Annotated[str, typer.Option("--from", help="First day, YYYY-MM-DD.")],
+    end: Annotated[str, typer.Option("--to", help="Last day, YYYY-MM-DD.")],
+) -> None:
+    """Download daily history from Kite Connect (never seals the lockbox)."""
+    from pi.research import backfill as bf  # noqa: PLC0415  (pulls in polars)
+
+    lo, hi = _parse_date(start, "--from"), _parse_date(end, "--to")
+    if lo > hi:
+        raise typer.BadParameter("--from is after --to", param_hint="--from")
+    if not symbols.is_file():
+        raise typer.BadParameter(f"{symbols} not found", param_hint="--symbols")
+    names = read_symbols(symbols)
+    if not names:
+        raise typer.BadParameter("no symbols in the file", param_hint="--symbols")
+    try:
+        key, token = secrets.get("kite_api_key"), secrets.get("kite_access_token")
+    except secrets.SecretError as exc:
+        typer.echo(f"pi backfill: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if not key or not token:
+        typer.echo(
+            "pi backfill: Kite credentials missing: pi secret set kite_api_key / "
+            "kite_access_token (the token expires daily)",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    try:
+        client = bf.make_client(key, token)
+        report = bf.run_backfill(project_root(), client, names, lo, hi, _now())
+    except bf.BackfillAborted as exc:
+        typer.echo(f"pi backfill: aborted: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except RuntimeError as exc:
+        typer.echo(f"pi backfill: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"ok:      {len(report.symbols_ok)}")
+    typer.echo(f"failed:  {len(report.symbols_failed)} {', '.join(report.symbols_failed)}".rstrip())
+    typer.echo(
+        f"unknown: {len(report.symbols_unknown)} {', '.join(report.symbols_unknown)}".rstrip()
+    )
+    typer.echo(f"rows:    {report.rows_written} ({report.bad_candles} bad candles skipped)")
+    typer.echo(f"survivorship: {report.survivorship_note}")
+    typer.echo("next: review this report, then run `pi seal-lockbox`")
+
+
+@app.command("seal-lockbox")
+def seal_lockbox_cmd(
+    force: bool = typer.Option(False, "--force", help="Seal despite failures in the backfill."),
+) -> None:
+    """Seal the most recent years of backfilled data as the lockbox (one time)."""
+    from pi.research import backfill as bf  # noqa: PLC0415
+
+    typer.echo(
+        "warning: sealing is one-time. After it, research begins and the lockbox stays "
+        "untouched until the gate."
+    )
+    try:
+        seal = bf.seal_lockbox(project_root(), _now(), force=force)
+    except (RuntimeError, ConfigError) as exc:
+        typer.echo(f"pi seal-lockbox: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"sealed from {seal.start}")
+    typer.echo(f"hash: {seal.content_hash}")
+
+
+NOT_WIRED = "lockbox metric computation is wired in a later work package"
+
+
+def compute_lockbox_metrics(path: Path) -> dict[str, float]:
+    raise NotImplementedError(NOT_WIRED)
+
+
+@gate_app.command("evaluate")
+def gate_evaluate(
+    trial: str = typer.Option(..., "--trial", help="Trial id of the finished walk-forward run."),
+    not_wired_ok: bool = typer.Option(
+        False,
+        "--i-understand-compute-is-not-wired",
+        help="Run anyway although lockbox metrics are not implemented: the look is burned.",
+    ),
+) -> None:
+    """Look at the lockbox exactly once and record the verdict. For the user only."""
+    from pi.research import gate  # noqa: PLC0415
+    from pi.research.harness import ResearchNotReady  # noqa: PLC0415
+
+    # run_gate_once burns the seal BEFORE it computes, so with compute unwired a run could
+    # only waste the lockbox: refuse before anything is touched.
+    if not not_wired_ok:
+        typer.echo(f"pi gate: refused: {NOT_WIRED}. Nothing was burned.", err=True)
+        raise typer.Exit(code=1)
+    typer.echo("This reads the lockbox ONCE. It burns the lockbox forever, whatever the result.")
+    typer.echo(f"warning: {NOT_WIRED}: this run will record a FAILED verdict.")
+    if not typer.confirm("Burn the lockbox now?", default=False):
+        typer.echo("aborted; nothing was burned")
+        raise typer.Exit(code=1)
+    try:
+        verdict = gate.run_gate_once(project_root(), trial, compute_lockbox_metrics, _now())
+    except NotImplementedError as exc:
+        typer.echo(f"pi gate: {exc} (the look is spent)", err=True)
+        raise typer.Exit(code=1) from exc
+    except (ResearchNotReady, ConfigError) as exc:
+        typer.echo(f"pi gate: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"verdict: {verdict.state}")
+    for reason in verdict.reasons:
+        typer.echo(f"  - {reason}")
+
+
+# --------------------------------------------------------------------------- ledger
+
+_ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
+
+
+def _any_isin(isin: str) -> int | None:
+    """Validation-only mapper: any well-formed ISIN is accepted."""
+    return 1 if _ISIN.fullmatch(isin) else None
+
+
+@ledger_app.command("check")
+def ledger_check() -> None:
+    """Validate data/ledger/*.csv and print each file's rows or its first error."""
+    from pi.ledger import importer  # noqa: PLC0415
+
+    root = project_root()
+    try:
+        holidays = load_one("calendar", root / "config").model.holiday_dates
+    except ConfigError as exc:
+        typer.echo(f"pi ledger check: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    files = sorted((root / "data" / "ledger").glob("*.csv"))
+    if not files:
+        typer.echo("no ledger files in data/ledger/")
+        return
+    bad = False
+    for f in files:
+        try:
+            if f.name.startswith("trades"):
+                n = len(importer.load_trades(f, _any_isin, holidays))
+            elif f.name.startswith("holdings"):
+                n = len(importer.load_holdings(f, _any_isin))
+            elif f.name.startswith("opening"):
+                n = len(importer.load_opening(f, _any_isin))
+            else:
+                raise importer.TradeImportError("name must start with trades, holdings or opening")
+        except (importer.TradeImportError, OSError, UnicodeDecodeError) as exc:
+            bad = True
+            typer.echo(f"  {f.name}: ERROR {exc}")
+            continue
+        typer.echo(f"  {f.name}: {n} rows ok")
+    if bad:
+        raise typer.Exit(code=1)
 
 
 # --------------------------------------------------------------------------- secrets
