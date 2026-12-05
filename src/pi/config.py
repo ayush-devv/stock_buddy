@@ -83,9 +83,33 @@ class GuardRules(_Strict):
     window_results_buffer_hours: int = Field(ge=48)  # SEBI minimum
 
 
+class FactorRules(_Strict):
+    winsor_z: float = Field(gt=0)
+    min_coverage: float = Field(gt=0, le=1)
+
+
+class WeightingRules(_Strict):
+    max_weight: float = Field(gt=0, le=1)
+    min_history_days: int = Field(ge=30)
+
+
+class ScoringRules(_Strict):
+    horizons_days: list[int] = Field(min_length=1)
+    scored_rules: list[str] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _positive(self) -> ScoringRules:
+        if any(h <= 0 for h in self.horizons_days):
+            raise ValueError("horizons_days must be positive")
+        return self
+
+
 class RulesConfig(_Strict):
     decide: DecideRules
     guard: GuardRules
+    factors: FactorRules
+    weighting: WeightingRules
+    scoring: ScoringRules
     alerts: AlertRules
 
 

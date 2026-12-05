@@ -12,6 +12,21 @@ guard:
   gsm_weekly_from_stage: 3       # GSM stage 3 and up trades only in a weekly session
   window_results_buffer_hours: 48  # SEBI PIT: window reopens 48h after results
 
+factors:
+  # Portfolio factor exposure (Track A1). Robust z-scores across the universe.
+  winsor_z: 3.0                  # clip standardised scores to +/- this
+  min_coverage: 0.5              # below this share of portfolio weight with data, flag the factor
+
+weighting:
+  # Risk-based weighting suggestions (Track A2). Advisory only; never orders.
+  max_weight: 0.40               # no single holding above this in a suggested portfolio
+  min_history_days: 120          # aligned daily returns needed before suggesting weights
+
+scoring:
+  # Alert scoring (Track A3, architecture §11.4).
+  horizons_days: [20, 60]        # trading days after the alert, from the next open
+  scored_rules: [DRAWDOWN, SURVEILLANCE, RISK_SHIFT]  # risk warnings: useful if the stock then lags the ETF
+
 alerts:
   shadow_days: 20                # new yellow rules run silently for this many trading days
   urgent_weekly_cap: 3           # more than this triggers a threshold review

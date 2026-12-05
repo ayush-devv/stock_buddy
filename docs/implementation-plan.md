@@ -290,6 +290,24 @@ Everything in this phase writes **outside `docs/`**, so it needs your go-ahead.
   - tested with Streamlit's `AppTest`.
 - **Still to build:** RESULTS_AHEAD, CRITICAL_FILING and PLEDGE (WP 2.3 and 2.5), alert scoring (WP 2.7), and the holdings, risk and tax pages once real data exists.
 
+### Track A: portfolio quant without files (planned 2026-12-05)
+
+These are built in parallel by three coding agents, each in its own git worktree with its own files, so they can't collide. An independent reviewer checks all three before anything is merged. The shared config (`rules.yaml` sections `factors`, `weighting` and `scoring`, plus their pydantic models) is written first by the coordinator, and the agents don't edit it.
+
+| WP | Owns (only these files) | Builds | Must prove with tests |
+|---|---|---|---|
+| **A1 Factor exposure** | `src/pi/analytics/factors.py`, `tests/test_factors.py` | (1) Per stock: momentum 12-1, distance from the 52-week high, low volatility (minus the 252-day realised vol), trend (price against the 200-day average). Uses `pi.analytics.series`. (2) Robust cross-sectional z-scores over the universe: (x − median) / (1.4826 · MAD), clipped to ± `winsor_z`. Short history gives NaN and is reported. (3) Portfolio exposure = Σ wᵢzᵢ over holdings that have a value, weights renormalised; coverage = the share of weight that had a value. (4) Benchmark = the equal-weighted universe mean. This is documented as a stand-in until index weights exist (WP 2.1). Active = portfolio − benchmark. (5) A factor is flagged when coverage < `min_coverage`. | Hand-worked z-scores, including the MAD = 0 case. Weighted exposure. Renormalising around a missing stock. Coverage flag. Winsor clip. No look-ahead: changing values after D leaves D's scores unchanged. |
+| **A2 Risk-based weighting** | `src/pi/analytics/weighting.py`, `tests/test_weighting.py` | (1) Inverse-volatility weights. (2) Equal risk contribution (ERC), long-only, Σw = 1. (3) Minimum variance, long-only, Σw = 1, each w ≤ `max_weight` (scipy SLSQP). (4) Uses `pi.analytics.portfolio.shrunk_covariance` and refuses if aligned history is below `min_history_days`. (5) A report of current against target weights, the rupee difference per holding, and any difference under `decide.min_sell_inr` marked "too small to act on". Advisory only: no orders and no cost or tax logic, which belong to `decide`. | A diagonal covariance gives ERC = inverse-vol. An identical covariance gives equal weights. The closed-form two-asset minimum variance. The cap is respected when binding and when infeasible (n·cap < 1 raises). ERC risk contributions are equal to 1e-6. Weights are ≥ 0 and sum to 1. Short history is refused. |
+| **A3 Alert scoring** | `src/pi/evaluate/alert_scoring.py`, `tests/test_alert_scoring.py` | (1) A `MIGRATIONS` table `alert_outcomes`: alert_id, horizon_days, alert_date, resolved_on, stock_ret, etf_ret, excess, useful, resolved_at; key (alert_id, horizon_days). (2) Resolve each alert of a rule in `scoring.scored_rules` that has a `security_id`, at each horizon. The return runs from the open of the trading day after the alert to the open `h` trading days later (§8). Excess = stock − ETF. A risk warning is useful if excess < 0. (3) It resolves only once enough data exists, is idempotent, and never re-scores. (4) A per-rule report: resolved count, precision, mean excess. Live and shadow are reported separately. (5) Alerts are read by SQL only; it must not import `pi.alerts` (the layering contract). | Hand-worked returns from opens. Not resolved before the horizon is reached. Idempotent re-runs. Unscored rules are skipped. Precision maths. Shadow and live are kept separate. |
+
+**Common rules for all three agents:**
+- Python 3.12, numpy, polars and scipy (already installed). No new dependencies.
+- Edit only the files listed for your package. Commit on your own branch.
+- Before committing, `uv run pytest -q`, `uv run ruff check .`, `uv run ruff format --check .` and `uv run lint-imports` must all pass.
+- Expected values in tests are worked by hand, never copied from the code under test.
+
+**Acceptance:** all three are merged, the reviewer's must-fix items are fixed, the full suite and the lint and contract checks are green, and the result is pushed to `main`.
+
 ## 8. Phase 3: research (about 95 h). Needs the Kite backfill, which is approved. It can overlap with Phase 2.
 
 **WP 3.5 status, 2026-11-23: harness built, and inactive by design** (`pi.research.harness`, `loader`, `splits`, `lockbox`).
