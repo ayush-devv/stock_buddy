@@ -203,3 +203,48 @@ def test_precision_report_empty(con) -> None:
 def test_resolve_rejects_naive_datetime(con) -> None:
     with pytest.raises(ValueError, match="naive"):
         s.resolve(con, DAYS, lambda *_: None, lambda _d: None, RULES, datetime(2026, 12, 1))  # noqa: DTZ001
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 0.0, -5.0, float("inf")])
+def test_non_finite_or_non_positive_exit_open_stays_unresolved(con, bad) -> None:
+    add(con, "a", at_ist(DAYS[2]))
+    stock, etf = legs(3, 20, 100.0, bad, 100.0, 100.0)
+    assert run(con, stock, etf) == []
+    assert con.execute("SELECT count(*) FROM alert_outcomes").fetchone() == (0,)
+
+
+def test_calendar_must_be_strictly_increasing(con) -> None:
+    with pytest.raises(ValueError, match="strictly increasing"):
+        run(con, {}, {}, days=[DAYS[1], DAYS[0]])
+    with pytest.raises(ValueError, match="strictly increasing"):
+        s.pending_overdue(con, [DAYS[0], DAYS[0]], RULES, DAYS[-1])
+
+
+def test_exit_day_after_now_is_not_resolved(con) -> None:
+    add(con, "a", at_ist(DAYS[2]))
+    stock, etf = legs(3, 20, 100.0, 90.0, 100.0, 100.0)
+    early = at_ist(DAYS[22], 12)  # one day before the exit day
+    assert s.resolve(con, DAYS, lambda _s, d: stock.get(d), etf.get, RULES, early) == []
+    on_day = at_ist(DAYS[23], 12)
+    assert len(s.resolve(con, DAYS, lambda _s, d: stock.get(d), etf.get, RULES, on_day)) == 1
+
+
+def test_entry_dates_counts_distinct_entry_days(con) -> None:
+    for i, d in enumerate([DAYS[2], DAYS[2], DAYS[3]]):
+        add(con, f"x{i}", at_ist(d), sec=i + 1)
+    prices = {d: 100.0 for d in DAYS}
+    run(
+        con, prices, dict(prices), rules=ScoringRules(horizons_days=[20], scored_rules=["DRAWDOWN"])
+    )
+    [row] = s.precision_report(con)
+    assert (row.resolved, row.entry_dates) == (3, 2)
+
+
+def test_pending_overdue_lists_passed_but_unresolved(con) -> None:
+    add(con, "a", at_ist(DAYS[2]))  # 20-day exit DAYS[23]
+    one = ScoringRules(horizons_days=[20], scored_rules=["DRAWDOWN"])
+    assert s.pending_overdue(con, DAYS, one, DAYS[22]) == []
+    assert s.pending_overdue(con, DAYS, one, DAYS[23]) == [("a", 20)]  # no opens: suspended
+    prices = {d: 100.0 for d in DAYS}
+    run(con, prices, dict(prices), rules=one)
+    assert s.pending_overdue(con, DAYS, one, DAYS[30]) == []

@@ -10,8 +10,9 @@ weighted mean of its holdings' z-scores.
 This describes what the portfolio is tilted towards today. It does not predict returns, and
 a high exposure is not a reason to buy or hold.
 
-Conventions: a stock with too little history for a factor gets NaN for that factor, is left
-out of that factor's median/MAD, and is listed in `FactorReport.insufficient`. Holdings
+Conventions: a stock with too little or invalid (NaN, inf, non-positive) history gets NaN
+for every factor it cannot compute, is left out of that factor's median/MAD, and is listed
+in `FactorReport.insufficient`. Holdings
 without a value are dropped and the remaining weights renormalised; `coverage` says how much
 of the portfolio that left. The benchmark is the equal-weighted mean z-score of the universe,
 a stand-in until index weights exist (WP 2.1). Only the series passed in is used, so nothing
@@ -42,6 +43,7 @@ FACTORS = ("momentum", "high_52w", "low_vol", "trend")
 
 MAD_SCALE = 1.4826  # makes MAD comparable to a standard deviation for normal data
 MIN_Z_SAMPLE = 3
+MEANAD_SCALE = 1.2533  # sqrt(pi/2): makes mean absolute deviation comparable to a std dev
 
 
 def _low_vol(p: NDArray[np.float64]) -> float:
@@ -63,24 +65,26 @@ def raw_factors(prices: ArrayLike) -> dict[str, float]:
     for name in FACTORS:
         try:
             out[name] = _RAW[name](p)
-        except InsufficientHistory:
+        except (InsufficientHistory, ValueError):  # too short, or NaN/inf/non-positive prices
             out[name] = math.nan
     return out
 
 
 def robust_z(values: Mapping[int, float], winsor: float) -> dict[int, float]:
     """Median/MAD z-scores clipped to +/- winsor. NaN stays NaN and is ignored for the
-    median and MAD. MAD == 0 gives 0.0 for every non-NaN value; fewer than 3 non-NaN
-    values give all NaN."""
+    median and MAD. If MAD == 0 (over half the values tie, e.g. many stocks at their 52-week
+    high) the scale falls back to 1.2533 * mean|x - median|; only when that is also 0 does
+    every non-NaN value get 0.0. Fewer than 3 non-NaN values give all NaN."""
     ok = {k: v for k, v in values.items() if not math.isnan(v)}
     if len(ok) < MIN_Z_SAMPLE:
         return {k: math.nan for k in values}
     x = np.array(list(ok.values()), dtype=np.float64)
     med = float(np.median(x))
     mad = float(np.median(np.abs(x - med)))
+    scale = MAD_SCALE * mad if mad > 0 else MEANAD_SCALE * float(np.mean(np.abs(x - med)))
     out = {k: math.nan for k in values}
     for k, v in ok.items():
-        out[k] = 0.0 if mad == 0 else float(np.clip((v - med) / (MAD_SCALE * mad), -winsor, winsor))
+        out[k] = 0.0 if scale == 0 else float(np.clip((v - med) / scale, -winsor, winsor))
     return out
 
 
@@ -97,7 +101,9 @@ class FactorExposure:
 @dataclass(frozen=True)
 class FactorReport:
     factors: dict[str, FactorExposure]
-    insufficient: tuple[int, ...]  # universe securities missing at least one factor
+    insufficient: tuple[
+        int, ...
+    ]  # universe securities with insufficient or invalid history (any factor NaN)
 
 
 def factor_report(

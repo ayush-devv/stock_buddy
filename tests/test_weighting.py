@@ -31,7 +31,7 @@ def test_erc_on_diagonal_equals_inverse_vol() -> None:
 
 
 def test_identical_covariance_gives_equal_weights() -> None:
-    cov = np.full((4, 4), 0.02)
+    cov = 0.01 * np.eye(4) + 0.01  # equal weights are the unique optimum
     for w in (wt.inverse_vol(cov), wt.equal_risk_contribution(cov), wt.min_variance(cov, 0.5)):
         assert w == approx([0.25] * 4, abs=1e-6)
 
@@ -51,8 +51,33 @@ def test_cap_binds_and_is_respected() -> None:
 
 
 def test_infeasible_cap_raises() -> None:
-    with pytest.raises(ValueError, match="infeasible"):
+    with pytest.raises(wt.CapInfeasible, match="at least ceil.1/max_weight. = 3 holdings") as e:
         wt.min_variance(np.eye(2), 0.4)  # 2 x 0.4 < 1
+    assert "max_weight 0.40; use 'erc' or 'inverse_vol'" in str(e.value)
+
+
+def test_cap_exactly_feasible() -> None:
+    cov = 0.01 * np.eye(4) + 0.01
+    assert wt.min_variance(cov, 0.25) == approx([0.25] * 4, abs=1e-8)
+
+
+def test_single_holding() -> None:
+    cov = np.array([[0.04]])
+    assert wt.inverse_vol(cov) == approx([1.0])
+    assert wt.equal_risk_contribution(cov) == approx([1.0])
+    with pytest.raises(wt.CapInfeasible):
+        wt.min_variance(cov, 0.4)
+
+
+def test_exceeds_cap_flag() -> None:
+    rets = np.random.default_rng(2).normal(0, 0.01, (200, 3))
+    rets[:, 0] *= 0.2  # a very quiet stock: inverse-vol puts well over 40% on it
+    vals = {1: 1.0, 2: 1.0, 3: 1.0}
+    iv = wt.suggest([1, 2, 3], vals, rets, "inverse_vol", RULES, 1.0)
+    assert iv.holdings[0].target_weight > 0.4 and iv.holdings[0].exceeds_cap
+    assert not iv.holdings[1].exceeds_cap
+    mv = wt.suggest([1, 2, 3], vals, rets, "min_variance", RULES, 1.0)
+    assert not any(h.exceeds_cap for h in mv.holdings)
 
 
 def test_erc_risk_contributions_equal() -> None:

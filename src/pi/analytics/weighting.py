@@ -22,12 +22,16 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.optimize import minimize
 
-from pi.analytics.portfolio import risk_contributions, shrunk_covariance, weights
-from pi.analytics.series import InsufficientHistory
+from pi.analytics.portfolio import shrunk_covariance, weights
+from pi.analytics.series import TRADING_DAYS, InsufficientHistory
 from pi.config import WeightingRules
 
 Method = Literal["inverse_vol", "erc", "min_variance"]
 _BOUND_TOL = 1e-8
+
+
+class CapInfeasible(ValueError):
+    """n x max_weight < 1: no long-only fully-invested portfolio respects the cap."""
 
 
 def _check_cov(cov: ArrayLike) -> NDArray[np.float64]:
@@ -74,7 +78,11 @@ def min_variance(cov: ArrayLike, max_weight: float) -> NDArray[np.float64]:
     c = _check_cov(cov)
     n = c.shape[0]
     if n * max_weight < 1.0 - 1e-12:
-        raise ValueError(f"infeasible: {n} holdings x cap {max_weight} < 1")
+        need = math.ceil(1.0 / max_weight - 1e-12)
+        raise CapInfeasible(
+            f"min-variance needs at least ceil(1/max_weight) = {need} holdings at max_weight "
+            f"{max_weight:.2f}; use 'erc' or 'inverse_vol'"
+        )
     scaled = c / np.mean(np.diag(c))  # daily covariances are ~1e-4; keep SLSQP well scaled
     res = minimize(
         lambda w: float(w @ scaled @ w),
@@ -116,6 +124,7 @@ class HoldingSuggestion:
     target_weight: float
     diff_inr: float  # target_weight x total - current value; positive means add
     actionable: bool  # False: too small to act on (under decide.min_sell_inr)
+    exceeds_cap: bool  # target_weight > max_weight (only inverse_vol/erc can)
 
 
 @dataclass(frozen=True)
@@ -134,7 +143,7 @@ def suggest(
     current_values: Mapping[int, float],
     rets: ArrayLike,
     method: Method,
-    rules_weighting: WeightingRules,
+    rules: WeightingRules,
     min_sell_inr: float,
 ) -> WeightingReport:
     """Current holdings -> risk-based target weights and the rupee gap per holding.
@@ -148,12 +157,12 @@ def suggest(
         raise ValueError("rets must be days x len(ids)")
     if set(ids) != set(current_values) or len(set(ids)) != len(ids):
         raise ValueError("ids must match the holdings in current_values, without repeats")
-    if x.shape[0] < rules_weighting.min_history_days:
+    if x.shape[0] < rules.min_history_days:
         raise InsufficientHistory(
-            f"{x.shape[0]} days of aligned history; need {rules_weighting.min_history_days}"
+            f"{x.shape[0]} days of aligned history; need {rules.min_history_days}"
         )
     cov, shrink = shrunk_covariance(x)
-    cap = rules_weighting.max_weight if method == "min_variance" else None
+    cap = rules.max_weight if method == "min_variance" else None
     target = target_weights(cov, method, cap)
     cur_w = weights(current_values)
     tgt_w = {i: float(t) for i, t in zip(ids, target, strict=True)}
@@ -161,14 +170,20 @@ def suggest(
     rows = []
     for i in ids:
         diff = tgt_w[i] * total - current_values[i]
-        rows.append(HoldingSuggestion(i, cur_w[i], tgt_w[i], diff, abs(diff) >= min_sell_inr))
-    tgt_risk = risk_contributions(ids, tgt_w, x)
+        over = tgt_w[i] > rules.max_weight + _BOUND_TOL
+        rows.append(HoldingSuggestion(i, cur_w[i], tgt_w[i], diff, abs(diff) >= min_sell_inr, over))
+    cur_vec = np.array([cur_w[i] for i in ids])
+    cur_var = float(cur_vec @ cov @ cur_vec)
+    tgt_var = float(target @ cov @ target)
+    cur_vol = math.sqrt(cur_var * TRADING_DAYS)
+    tgt_vol = math.sqrt(tgt_var * TRADING_DAYS)
+    share = target * (cov @ target) / tgt_var
     return WeightingReport(
         method=method,
         holdings=tuple(rows),
-        current_vol=risk_contributions(ids, cur_w, x).vol,
-        target_vol=tgt_risk.vol,
-        target_contribution=tgt_risk.contribution,
+        current_vol=cur_vol,
+        target_vol=tgt_vol,
+        target_contribution={i: float(c) for i, c in zip(ids, share, strict=True)},
         shrinkage=shrink,
         cap_applied=cap,
     )
