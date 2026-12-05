@@ -84,8 +84,13 @@ def status() -> None:
     try:
         state = dict(con.execute("SELECT key, value FROM system_state").fetchall())
         recent = con.execute(
-            "SELECT trade_date, status, detail FROM run_log "
+            "SELECT trade_date, status, detail FROM run_log WHERE status NOT LIKE 'portfolio:%' "
             "ORDER BY finished_at DESC, trade_date DESC NULLS LAST LIMIT 5"
+        ).fetchall()
+        steps = con.execute(
+            "SELECT status, detail FROM run_log WHERE run_id = (SELECT run_id FROM run_log "
+            "WHERE status LIKE 'portfolio:%' ORDER BY finished_at DESC LIMIT 1) "
+            "AND status LIKE 'portfolio:%'"
         ).fetchall()
         row = con.execute("SELECT count(*) FROM refdata_issues WHERE resolved_at IS NULL")
         issues = row.fetchone()[0]
@@ -105,6 +110,14 @@ def status() -> None:
         )
     if issues:
         typer.echo(f"refdata issues open: {issues} (new ISINs needing a link or confirmation)")
+    if steps:
+        order = ["ledger", "reconcile", "prices", "analytics", "alerts", "scoring"]
+        named = sorted(
+            ((st.removeprefix("portfolio:"), d or "") for st, d in steps),
+            key=lambda x: order.index(x[0]) if x[0] in order else len(order),
+        )
+        parts = [f"{n} {d.replace(':', ': ', 1)}" for n, d in named]
+        typer.echo("portfolio: " + ", ".join(parts))
     typer.echo("recent:")
     for trade_date, st, detail in recent:
         label = trade_date.isoformat() if trade_date else "-"
@@ -281,9 +294,12 @@ def seal_lockbox_cmd(
     from pi.research import backfill as bf  # noqa: PLC0415
 
     typer.echo(
-        "warning: sealing is one-time. After it, research begins and the lockbox stays "
-        "untouched until the gate."
+        "warning: sealing is one-time and a seal can't be replaced. After it, research begins "
+        "and the lockbox stays untouched until the gate."
     )
+    if not typer.confirm("Seal the lockbox now?", default=False):
+        typer.echo("aborted; nothing was sealed")
+        raise typer.Exit(code=1)
     try:
         seal = bf.seal_lockbox(project_root(), _now(), force=force)
     except (RuntimeError, ConfigError) as exc:
@@ -337,42 +353,83 @@ def gate_evaluate(
 _ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
 
 
-def _any_isin(isin: str) -> int | None:
-    """Validation-only mapper: any well-formed ISIN is accepted."""
-    return 1 if _ISIN.fullmatch(isin) else None
+def _isin_lookup(root: Path):
+    """(lookup, note, close): the snapshot's isin_map (read-only), else format-only ids."""
+    snap = root / "data" / "pi_read.duckdb"
+    if snap.exists():
+        from pi.refdata import securities  # noqa: PLC0415
+
+        con = db.connect(snap, read_only=True)
+        try:
+            con.execute("SELECT 1 FROM isin_map LIMIT 1")
+        except Exception:
+            con.close()
+        else:
+            return (lambda isin: securities.security_for_isin(con, isin)), None, con.close
+    ids: dict[str, int] = {}
+
+    def fallback(isin: str) -> int | None:
+        if not _ISIN.fullmatch(isin):
+            return None
+        return ids.setdefault(isin, len(ids) + 1)
+
+    note = "note: no ISIN map yet (run `pi run` once): ISINs checked for format only"
+    return fallback, note, lambda: None
 
 
 @ledger_app.command("check")
 def ledger_check() -> None:
-    """Validate data/ledger/*.csv and print each file's rows or its first error."""
+    """Validate data/ledger/*.csv the way the evening run reads it, then build the book."""
+    from pi.config import load_all  # noqa: PLC0415
+    from pi.ledger import book as ledger_book  # noqa: PLC0415
     from pi.ledger import importer  # noqa: PLC0415
+    from pi.ledger.tax import TaxScopeError  # noqa: PLC0415
 
     root = project_root()
     try:
-        holidays = load_one("calendar", root / "config").model.holiday_dates
+        cfg = load_all(root / "config")
     except ConfigError as exc:
         typer.echo(f"pi ledger check: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+    holidays = cfg.calendar.holiday_dates
     files = sorted((root / "data" / "ledger").glob("*.csv"))
     if not files:
         typer.echo("no ledger files in data/ledger/")
         return
+    lookup, note, close = _isin_lookup(root)
+    if note:
+        typer.echo(note)
     bad = False
-    for f in files:
+    entries: list = []
+    try:
+        for f in files:
+            try:
+                if f.name.startswith("trades"):
+                    got = importer.load_trades(f, lookup, holidays)
+                    entries += got
+                elif f.name.startswith("holdings"):
+                    got = importer.load_holdings(f, lookup)
+                elif f.name.startswith("opening"):
+                    got = importer.load_opening(f, lookup)
+                    entries += got
+                else:
+                    msg = "name must start with trades, holdings or opening"
+                    raise importer.TradeImportError(msg)
+            except (importer.TradeImportError, OSError, UnicodeDecodeError) as exc:
+                bad = True
+                typer.echo(f"  {f.name}: ERROR {exc}")
+                continue
+            typer.echo(f"  {f.name}: {len(got)} rows ok")
+    finally:
+        close()
+    if not bad and entries:
         try:
-            if f.name.startswith("trades"):
-                n = len(importer.load_trades(f, _any_isin, holidays))
-            elif f.name.startswith("holdings"):
-                n = len(importer.load_holdings(f, _any_isin))
-            elif f.name.startswith("opening"):
-                n = len(importer.load_opening(f, _any_isin))
-            else:
-                raise importer.TradeImportError("name must start with trades, holdings or opening")
-        except (importer.TradeImportError, OSError, UnicodeDecodeError) as exc:
+            ledger_book.build(entries, cfg.tax)
+        except (ledger_book.LedgerError, TaxScopeError) as exc:
             bad = True
-            typer.echo(f"  {f.name}: ERROR {exc}")
-            continue
-        typer.echo(f"  {f.name}: {n} rows ok")
+            typer.echo(f"  book: ERROR {exc}")
+        else:
+            typer.echo("  book: builds ok (opening + trades)")
     if bad:
         raise typer.Exit(code=1)
 

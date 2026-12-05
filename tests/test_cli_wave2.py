@@ -15,6 +15,7 @@ from pi.ops import secrets
 from pi.research import backfill as bf
 from pi.research import gate
 from pi.research.lockbox import Seal
+from pi.store import db
 
 ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
@@ -98,10 +99,22 @@ def test_seal_lockbox_prints_start_and_hash(home: Path, monkeypatch: pytest.Monk
         return Seal(date(2024, 6, 1), "abc123", now, False)
 
     monkeypatch.setattr(bf, "seal_lockbox", fake)
-    result = runner.invoke(app, ["seal-lockbox", "--force"])
+    result = runner.invoke(app, ["seal-lockbox", "--force"], input="y\n")
     assert result.exit_code == 0 and calls == [True]
     assert "one-time" in result.output and "2024-06-01" in result.output
     assert "abc123" in result.output
+
+
+@pytest.mark.parametrize("args", [[], ["--force"]])
+@pytest.mark.parametrize("answer", ["n\n", ""])
+def test_seal_lockbox_needs_confirmation(
+    home: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], answer: str
+) -> None:
+    calls: list = []
+    monkeypatch.setattr(bf, "seal_lockbox", lambda *a, **k: calls.append(1))
+    result = runner.invoke(app, ["seal-lockbox", *args], input=answer)
+    assert result.exit_code == 1 and calls == []
+    assert "can't be replaced" in result.output
 
 
 def test_seal_lockbox_failure_exits_1(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -109,7 +122,7 @@ def test_seal_lockbox_failure_exits_1(home: Path, monkeypatch: pytest.MonkeyPatc
         raise RuntimeError("no backfill report found")
 
     monkeypatch.setattr(bf, "seal_lockbox", fail)
-    result = runner.invoke(app, ["seal-lockbox"])
+    result = runner.invoke(app, ["seal-lockbox"], input="y\n")
     assert result.exit_code == 1 and "no backfill report" in result.output
 
 
@@ -218,6 +231,63 @@ def test_ledger_check_good_file(home: Path) -> None:
     result = runner.invoke(app, ["ledger", "check"])
     assert result.exit_code == 0, result.output
     assert "trades_2025.csv: 2 rows ok" in result.output
+    assert "format only" in result.output and "book: builds ok" in result.output
+
+
+def test_ledger_check_reports_oversell_from_the_book(home: Path) -> None:
+    oversell = GOOD_TRADES.replace(",SELL,4,", ",SELL,40,")
+    _ledger(home, trades_2025=oversell)
+    result = runner.invoke(app, ["ledger", "check"])
+    assert result.exit_code == 1 and "book: ERROR" in result.output
+
+
+def _snapshot_with_isin(home: Path) -> None:
+    from pi.refdata import securities
+
+    (home / "data").mkdir(exist_ok=True)
+    con = db.connect(home / "data" / "pi_read.duckdb")
+    db.migrate(con, "refdata", securities.MIGRATIONS)
+    con.execute("INSERT INTO securities VALUES (1, '2020-01-01', false, NULL)")
+    con.execute("INSERT INTO isin_map VALUES ('INE009A01021', 1, '2020-01-01', 'first')")
+    con.close()
+
+
+def test_ledger_check_uses_the_snapshot_isin_map(home: Path) -> None:
+    _snapshot_with_isin(home)
+    _ledger(home, trades_2025=GOOD_TRADES.replace("INE009A01021", "INE002A01018"))
+    result = runner.invoke(app, ["ledger", "check"])
+    assert result.exit_code == 1
+    assert "unknown ISIN" in result.output and "format only" not in result.output
+    (home / "data" / "ledger" / "trades_2025.csv").write_text(GOOD_TRADES)
+    result = runner.invoke(app, ["ledger", "check"])
+    assert result.exit_code == 0, result.output
+    assert "book: builds ok" in result.output
+
+
+def test_status_summarises_portfolio_steps_on_one_line(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (home / "data").mkdir()
+    con = db.connect(home / "data" / "pi_read.duckdb")
+    db.migrate(con, "core", db.CORE_MIGRATIONS)
+    from pi.refdata import securities
+
+    db.migrate(con, "refdata", securities.MIGRATIONS)
+    for i in range(7):
+        con.execute(
+            "INSERT INTO run_log VALUES ('r', ?, now(), now() - to_seconds(?), 'ok', NULL)",
+            [date(2026, 11, 1 + i), 100 + i],
+        )
+    for name, detail in [("ledger", "ok"), ("reconcile", "skipped:no holdings*.csv")]:
+        con.execute(
+            "INSERT INTO run_log VALUES ('r', NULL, now(), now(), ?, ?)",
+            [f"portfolio:{name}", detail],
+        )
+    con.close()
+    result = runner.invoke(app, ["status"])
+    assert "portfolio: ledger ok, reconcile skipped: no holdings*.csv" in result.output
+    assert result.output.count("ok") >= 5  # core rows are not crowded out
+    assert "portfolio:ledger" not in result.output
 
 
 def test_ledger_check_reports_the_line_of_a_bad_file(home: Path) -> None:

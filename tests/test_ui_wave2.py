@@ -158,3 +158,14 @@ def test_reconciliation_without_mismatches_and_skipped_weighting(
     at = _app(project, monkeypatch)
     assert any("matches broker" in s.value for s in at.success)
     assert any("fewer than 5 holdings" in i.value for i in at.info)
+
+
+def test_reconciliation_shows_the_statement_date_and_file(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_reports(
+        project / "data" / "pi_read.duckdb",
+        {"reconcile": {"as_of": "2026-11-14", "file": "holdings_nov.csv", "mismatches": []}},
+    )
+    at = _app(project, monkeypatch)
+    assert any("2026-11-14 (holdings_nov.csv)" in s.value for s in at.success)

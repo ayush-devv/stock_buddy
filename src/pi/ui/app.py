@@ -165,12 +165,16 @@ try:
     with recon_tab:
         recon = report("reconcile")
         if recon is not None:
-            mism = recon["payload"].get("mismatches", [])
+            rp = recon["payload"]
+            mism = rp.get("mismatches", [])
+            stmt = rp.get("as_of", "unknown date")
+            if rp.get("file"):
+                stmt = f"{stmt} ({rp['file']})"
             if mism:
-                st.error(f"{len(mism)} mismatch(es) against the broker as of {recon['asof']}")
+                st.error(f"{len(mism)} mismatch(es) against the broker statement of {stmt}")
                 st.dataframe(mism, hide_index=True, width="stretch")
             else:
-                st.success("matches broker")
+                st.success(f"matches broker (statement of {stmt})")
 
     with prec_tab:
         precision = report("alert_precision")
