@@ -172,13 +172,20 @@ def _load_wf(con: duckdb.DuckDBPyConnection, trial_id: str, spec_hash: str) -> d
     return dict(json.loads(finished[-1][2])["metrics"])
 
 
-def lockbox_hash(lockbox_path: Path) -> str:
-    """Recompute the sealed copy's hash the way the backfill computed it."""
+def seal_dir(root: Path, seal_start: date) -> Path:
+    """The current seal's own directory, data/lockbox/<start>/ (backfill.seal_lockbox)."""
+    return lockbox_dir(root / "data") / seal_start.isoformat()
+
+
+def lockbox_hash(path: Path) -> str:
+    """Recompute a seal directory's hash exactly as backfill.seal_lockbox computed it:
+    every file in <seal dir>/kite_daily/, so an added or removed file also changes it."""
     from pi.research import backfill  # lazy: backfill pulls in polars
 
     pairs = [
         (p.name, hashlib.sha256(p.read_bytes()).hexdigest())
-        for p in sorted((lockbox_path / backfill.SOURCE).glob("*.parquet"))
+        for p in sorted((path / backfill.SOURCE).iterdir())
+        if p.is_file()
     ]
     return backfill.content_hash_of(pairs)
 
@@ -234,7 +241,7 @@ def run_gate_once(
             _record(con, loaded.version, seal.start, now, v, wf, None, trial_id)
             return v
 
-        path = lockbox_dir(root / "data")
+        path = seal_dir(root, seal.start)
         try:
             if lockbox_hash(path) != seal.content_hash:
                 return fail("lockbox contents changed since sealing")

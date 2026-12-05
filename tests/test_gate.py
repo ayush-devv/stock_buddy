@@ -18,6 +18,7 @@ from pi.research.gate import (
     check_criteria,
     lockbox_hash,
     run_gate_once,
+    seal_dir,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,16 +53,24 @@ def register(project: Path) -> None:
 FAKE_GIT = harness.GitState("abc123", dirty=True, diff_hash="d" * 64)
 
 
+SEAL_START = date(2026, 1, 1)
+
+
+def box_dir(project: Path) -> Path:
+    """The per-seal layout backfill.seal_lockbox writes: data/lockbox/<start>/kite_daily/."""
+    return seal_dir(project, SEAL_START) / backfill.SOURCE
+
+
 def write_lockbox(project: Path) -> str:
-    box = project / "data" / "lockbox" / backfill.SOURCE
+    box = box_dir(project)
     box.mkdir(parents=True)
     (box / "2026-01-02__v001.parquet").write_bytes(b"sealed bytes")
-    return lockbox_hash(project / "data" / "lockbox")
+    return lockbox_hash(seal_dir(project, SEAL_START))
 
 
 def seal(project: Path, content_hash: str = "h" * 64) -> None:
     con = harness.open_research_db(project)
-    lockbox.record_seal(con, date(2026, 1, 1), content_hash, T0 - timedelta(days=10))
+    lockbox.record_seal(con, SEAL_START, content_hash, T0 - timedelta(days=10))
     con.close()
 
 
@@ -236,7 +245,7 @@ def test_run_gate_once_passes_and_records(ready: Path, tid: str) -> None:
 
     v = run_gate_once(ready, tid, compute, T0)
     assert v == Verdict(True, "PAPER", ())
-    assert seen == [ready / "data" / "lockbox"]
+    assert seen == [seal_dir(ready, SEAL_START)]  # the current seal's own directory
     rows = verdict_rows(ready)
     assert [r[0] for r in rows] == ["FAILED", "PAPER"]  # provisional, then final
     assert "no result" in rows[0][2]
@@ -324,8 +333,36 @@ def _record_first_only():
     return rec
 
 
+def test_gate_verifies_the_hash_seal_lockbox_wrote(tmp_path: Path) -> None:
+    """End to end across C1 and C4: seal with the real seal_lockbox, then the gate's
+    recomputed hash of the same per-seal directory must match the recorded seal."""
+    import polars as pl
+
+    from pi.store.clock import IST
+    from pi.store.raw import RawStore
+
+    shutil.copytree(ROOT / "config", tmp_path / "config")
+    store = RawStore(tmp_path / "data" / "raw")
+    for d in (date(2023, 6, 1), date(2025, 6, 2), date(2026, 6, 1)):
+        frame = pl.DataFrame(
+            {"trade_date": [d], "symbol": ["AAA"], "open": [10.0], "high": [11.0],
+             "low": [9.0], "close": [10.5], "volume": [100]}
+        )  # fmt: skip
+        store.write(
+            "kite_daily",
+            d,
+            frame,
+            source_file_sha=d.isoformat(),
+            ingested_at=datetime(2026, 6, 2, tzinfo=IST),
+            known_at_synthetic=True,
+        )
+    (tmp_path / "data" / "backfill_report.json").write_text('{"symbols_failed": []}')
+    sealed = backfill.seal_lockbox(tmp_path, T0)
+    assert lockbox_hash(seal_dir(tmp_path, sealed.start)) == sealed.content_hash
+
+
 def test_changed_lockbox_contents_fail_without_compute(ready: Path, tid: str) -> None:
-    f = ready / "data" / "lockbox" / backfill.SOURCE / "2026-01-02__v001.parquet"
+    f = box_dir(ready) / "2026-01-02__v001.parquet"
     f.write_bytes(b"tampered")
     calls: list[Path] = []
     v = run_gate_once(ready, tid, lambda p: calls.append(p) or GOOD_LB, T0)

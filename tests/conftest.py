@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-import shutil
+import os
+
+# One OpenMP thread for scikit-learn's gradient boosting in tests: under heavy machine
+# load the default thread pool made the model tests hang. Set before sklearn is imported.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import shutil  # noqa: E402
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
