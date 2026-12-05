@@ -13,9 +13,15 @@ direction or produces an order; the weighting report is advisory.
 
 Judgement calls (see the WP report):
 - Reports are keyed by `asof`, the newest trade date with a bhavcopy (else today, IST).
-- Quantities come from the ledger only. Corporate actions are not applied to the book
-  automatically, so after a split the quantity is stale until the ledger records it; the
-  reconcile report then shows a mismatch. Prices are adjusted, the newest close is raw.
+- Quantities come from the ledger, plus `Split`/`Bonus` entries derived from the stored
+  corporate actions (ex_date up to asof, securities the entries hold; a bonus is credited on
+  its ex-date). Without a corp-actions list nothing is derived. Opening lots are treated as
+  pre-action quantities at their `acquired` date. Prices are adjusted as of asof.
+- An unexplained price gap (published prev_close vs our previous raw close, more than 1%, with
+  no split or bonus ex-dated in between) excludes that security from DRAWDOWN, RISK_SHIFT and
+  alert scoring, and is noted in the analytics detail.
+- LEDGER_INVALID, HOLDINGS_MISMATCH and PORTFOLIO_FAILED are edge-triggered on a fingerprint
+  kept in `portfolio_alert_state` (still subject to run_alerts' 20h send cooldown).
 - Risk and weighting use the last RISK_WINDOW aligned daily returns.
 - The scoring ETF is the bhavcopy symbol ETF_SYMBOL; without it the outcomes are not resolved.
 """
@@ -28,9 +34,10 @@ import re
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
 
@@ -42,12 +49,12 @@ from pi.alerts import engine, rules, run_alerts
 from pi.alerts.telegram import AlertMessage
 from pi.analytics import factors, portfolio, weighting
 from pi.analytics.series import InsufficientHistory
-from pi.config import Configs
+from pi.config import ConfigError, Configs
 from pi.evaluate import alert_scoring
 from pi.ledger import book as ledger
 from pi.ledger.importer import TradeImportError, load_holdings, load_opening, load_trades
 from pi.ledger.reconcile import reconcile
-from pi.ledger.tax import TaxScopeError, compute_fy, fy_bounds, fy_start_year
+from pi.ledger.tax import CarryForward, TaxScopeError, compute_fy, fy_bounds, fy_start_year
 from pi.refdata import securities
 from pi.refdata.calendar import trading_days
 from pi.store.adjust import adjust_prices, latest_actions
@@ -64,7 +71,17 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             PRIMARY KEY (asof_date, kind)
         )""",
     ),
+    (
+        """CREATE TABLE IF NOT EXISTS portfolio_alert_state (
+            key VARCHAR PRIMARY KEY,
+            fingerprint VARCHAR NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL
+        )""",
+    ),
 )
+
+GAP_TOL = 0.01  # |published prev_close / our previous raw close - 1| above this is a gap
+GAP_RISK_DAYS = 370  # a gap this recent invalidates the 1-year volatility history
 
 PRICE_SERIES = ("EQ", "BE", "BZ")
 MIN_RISK_DAYS = 30
@@ -114,6 +131,9 @@ class _Ctx:
     actions: pl.DataFrame | None = None  # latest corp actions with security_id
     tri: dict[date, float] = field(default_factory=dict)
     tax: dict | None = None
+    gaps: dict[int, list[date]] = field(default_factory=dict)  # unexplained price gaps
+    alerted: bool = False  # the running step already raised its own alert
+    _corp_loaded: bool = False
     _isin_map: dict[str, int] | None = None
     _positions: list[dict] | None = None
 
@@ -158,8 +178,30 @@ def _write_report(ctx: _Ctx, kind: str, payload) -> None:
     ctx.result.reports.append(kind)
 
 
-def _fire(ctx: _Ctx, message: AlertMessage) -> None:
-    ctx.result.run_alerts.append(run_alerts.fire(ctx.con, message, ctx.notifier, ctx.now))
+def _edge(ctx: _Ctx, key: str, fingerprint: str | None, message: AlertMessage | None = None):
+    """Edge-triggered run alert: fire only when `fingerprint` differs from the one already
+    alerted for `key`; None means the problem is gone, which re-arms it. A fingerprint is
+    remembered only once the alert was delivered (an undelivered one retries next run)."""
+    row = ctx.con.execute(
+        "SELECT fingerprint FROM portfolio_alert_state WHERE key = ?", [key]
+    ).fetchone()
+    if fingerprint is None:
+        if row:
+            ctx.con.execute("DELETE FROM portfolio_alert_state WHERE key = ?", [key])
+        return
+    if row and row[0] == fingerprint:
+        return
+    assert message is not None
+    outcome = run_alerts.fire(ctx.con, message, ctx.notifier, ctx.now)
+    ctx.result.run_alerts.append(outcome)
+    if outcome in ("delivered", "cooldown"):
+        ctx.con.execute(
+            "INSERT OR REPLACE INTO portfolio_alert_state VALUES (?, ?, ?)",
+            [key, fingerprint, ctx.now],
+        )
+
+
+LEDGER_INVALID = AlertMessage("red", "LEDGER_INVALID")
 
 
 def _isin_to_sid(ctx: _Ctx) -> dict[str, int]:
@@ -207,72 +249,16 @@ def _need_prices(ctx: _Ctx) -> pl.DataFrame:
 
 
 def _entry_date(e) -> date:
-    return e.acquired if isinstance(e, ledger.Opening) else e.trade_date
+    if isinstance(e, ledger.Opening):
+        return e.acquired
+    return e.trade_date if isinstance(e, ledger.Buy | ledger.Sell) else e.ex_date
 
 
 def _lookup(ctx: _Ctx) -> Callable[[str], int | None]:
     return lambda isin: securities.security_for_isin(ctx.con, isin)
 
 
-# --------------------------------------------------------------------------- 1. ledger
-
-
-def _step_ledger(ctx: _Ctx) -> None:
-    d = ctx.ledger_dir
-    if not d.is_dir():
-        raise _Skip("no data/ledger directory")
-    openings, trades = sorted(d.glob("opening*.csv")), sorted(d.glob("trades*.csv"))
-    if not openings and not trades:
-        raise _Skip("no opening*.csv or trades*.csv in data/ledger")
-    holidays = ctx.cfg.calendar.holiday_dates
-    lookup = _lookup(ctx)
-    entries: list = []
-    try:
-        for p in openings:
-            try:
-                entries += load_opening(p, lookup)
-            except TradeImportError as exc:
-                raise TradeImportError(f"{p.name}: {exc}") from exc
-        for p in trades:
-            try:
-                entries += load_trades(p, lookup, holidays)
-            except TradeImportError as exc:
-                raise TradeImportError(f"{p.name}: {exc}") from exc
-        book = ledger.build(entries, ctx.cfg.tax)
-    except (TradeImportError, ledger.LedgerError, TaxScopeError):
-        _fire(ctx, AlertMessage("red", "LEDGER_INVALID"))
-        raise
-    ctx.entries, ctx.book = entries, book
-
-
-# --------------------------------------------------------------------------- 2. reconcile
-
-
-def _step_reconcile(ctx: _Ctx) -> None:
-    book = _need_book(ctx)
-    files = sorted(ctx.ledger_dir.glob("holdings*.csv"))
-    if not files:
-        raise _Skip("no holdings*.csv in data/ledger")
-    path = files[-1]
-    try:
-        held = load_holdings(path, _lookup(ctx))
-    except TradeImportError as exc:
-        _fire(ctx, AlertMessage("red", "LEDGER_INVALID"))
-        raise TradeImportError(f"{path.name}: {exc}") from exc
-    if not held:
-        raise _Skip(f"{path.name} has no rows")
-    as_of = max(h.as_of for h in held)
-    if book.trades and max(t[0] for t in book.trades) > as_of:
-        # reconcile wants a book without later trades: rebuild from the entries up to as_of
-        book = ledger.build([e for e in ctx.entries if _entry_date(e) <= as_of], ctx.cfg.tax)
-    found = reconcile(book, held, as_of)
-    rows = [{**asdict(m), "symbol": _symbol(ctx, m.security_id)} for m in found]
-    _write_report(ctx, "reconcile", {"as_of": as_of, "file": path.name, "mismatches": rows})
-    if found:
-        _fire(ctx, AlertMessage("red", "HOLDINGS_MISMATCH"))
-
-
-# --------------------------------------------------------------------------- 3. prices
+# --------------------------------------------------------------------------- corp actions
 
 
 def _map_actions(ctx: _Ctx, latest: pl.DataFrame) -> pl.DataFrame:
@@ -294,6 +280,178 @@ def _map_actions(ctx: _Ctx, latest: pl.DataFrame) -> pl.DataFrame:
     return latest.join(pl.DataFrame(pairs, schema=schema, orient="row"), on=["symbol", "ex_date"])
 
 
+def _corp(ctx: _Ctx) -> pl.DataFrame | None:
+    """The latest corporate-actions snapshot with security ids; None if no list is stored."""
+    if not ctx._corp_loaded:
+        corp = ctx.store.as_of("corp_actions", ctx.cutoff)
+        ctx.actions = _map_actions(ctx, latest_actions(corp)) if corp.height else None
+        ctx._corp_loaded = True
+    return ctx.actions
+
+
+_SPLIT_BONUS_COLS = ["security_id", "action_type", "ex_date", "ratio_new", "ratio_old"]
+
+
+def _split_bonus(actions: pl.DataFrame | None) -> pl.DataFrame:
+    """Split and bonus rows with usable ratios, one per (security, type, ex_date)."""
+    if actions is None:
+        return pl.DataFrame(
+            schema={
+                "security_id": pl.Int64,
+                "action_type": pl.String,
+                "ex_date": pl.Date,
+                "ratio_new": pl.Int64,
+                "ratio_old": pl.Int64,
+            }
+        )
+    return (
+        actions.filter(
+            pl.col("action_type").is_in(["split", "bonus"])
+            & (pl.col("ratio_new") > 0)
+            & (pl.col("ratio_old") > 0)
+        )
+        .select(_SPLIT_BONUS_COLS)
+        .unique(subset=["security_id", "action_type", "ex_date"], keep="first")
+    )
+
+
+def _book_actions(ctx: _Ctx, entries: list) -> list:
+    """Split and Bonus ledger entries for the securities the entries hold, with ex_date up to
+    asof. A bonus is taken as allotted and credited on its ex-date (an approximation)."""
+    held = {e.security for e in entries}
+    rows = (
+        _split_bonus(_corp(ctx))
+        .filter(pl.col("security_id").is_in(held) & (pl.col("ex_date") <= ctx.asof))
+        .sort("ex_date", "security_id")
+    )
+    out: list = []
+    for sid, kind, ex, new, old in rows.iter_rows():
+        ratio = Fraction(new, old)
+        out.append(
+            ledger.Split(sid, ex, ratio)
+            if kind == "split"
+            else ledger.Bonus(sid, ex, ratio, ex, ex)
+        )
+    return out
+
+
+# --------------------------------------------------------------------------- 1. ledger
+
+
+def _load_ledger(ctx: _Ctx) -> None:
+    d = ctx.ledger_dir
+    if not d.is_dir():
+        raise _Skip("no data/ledger directory")
+    openings, trades = sorted(d.glob("opening*.csv")), sorted(d.glob("trades*.csv"))
+    if not openings and not trades:
+        raise _Skip("no opening*.csv or trades*.csv in data/ledger")
+    holidays = ctx.cfg.calendar.holiday_dates
+    lookup = _lookup(ctx)
+    entries: list = []
+    for p in openings:
+        try:
+            entries += load_opening(p, lookup)
+        except TradeImportError as exc:
+            raise TradeImportError(f"{p.name}: {exc}") from exc
+    for p in trades:
+        try:
+            entries += load_trades(p, lookup, holidays)
+        except TradeImportError as exc:
+            raise TradeImportError(f"{p.name}: {exc}") from exc
+    entries += _book_actions(ctx, entries)
+    ctx.entries, ctx.book = entries, ledger.build(entries, ctx.cfg.tax)
+
+
+def _step_ledger(ctx: _Ctx) -> None:
+    key = "LEDGER_INVALID:ledger"
+    try:
+        _load_ledger(ctx)
+    except _Skip:
+        _edge(ctx, key, None)
+        raise
+    except (TradeImportError, ledger.LedgerError, TaxScopeError) as exc:
+        ctx.alerted = True
+        _edge(ctx, key, str(exc), LEDGER_INVALID)
+        raise
+    _edge(ctx, key, None)
+
+
+# --------------------------------------------------------------------------- 2. reconcile
+
+
+def _newest_holdings(ctx: _Ctx):
+    """(path, rows) of the holdings file with the greatest as_of; later name wins a tie."""
+    best = None
+    for path in sorted(ctx.ledger_dir.glob("holdings*.csv")):
+        try:
+            held = load_holdings(path, _lookup(ctx))
+        except TradeImportError as exc:
+            raise TradeImportError(f"{path.name}: {exc}") from exc
+        if held and (best is None or max(h.as_of for h in held) >= max(h.as_of for h in best[1])):
+            best = (path, held)
+    if best is None:
+        raise _Skip("no holdings*.csv with rows in data/ledger")
+    return best
+
+
+def _step_reconcile(ctx: _Ctx) -> None:
+    book = _need_book(ctx)
+    inv, mis = "LEDGER_INVALID:holdings", "HOLDINGS_MISMATCH"
+    try:
+        path, held = _newest_holdings(ctx)
+    except _Skip:
+        _edge(ctx, inv, None)
+        raise
+    except TradeImportError as exc:
+        ctx.alerted = True
+        _edge(ctx, inv, str(exc), LEDGER_INVALID)
+        raise
+    _edge(ctx, inv, None)
+    as_of = max(h.as_of for h in held)
+    if book.trades and max(t[0] for t in book.trades) > as_of:
+        # reconcile wants a book without later trades: rebuild from the entries up to as_of
+        book = ledger.build([e for e in ctx.entries if _entry_date(e) <= as_of], ctx.cfg.tax)
+    found = reconcile(book, held, as_of)
+    rows = [{**asdict(m), "symbol": _symbol(ctx, m.security_id)} for m in found]
+    _write_report(ctx, "reconcile", {"as_of": as_of, "file": path.name, "mismatches": rows})
+    fingerprint = None
+    if found:
+        fingerprint = json.dumps(
+            [path.name, as_of.isoformat(), sorted(map(repr, found))], sort_keys=True
+        )
+    _edge(ctx, mis, fingerprint, AlertMessage("red", "HOLDINGS_MISMATCH"))
+
+
+# --------------------------------------------------------------------------- 3. prices
+
+
+def _unexplained_gaps(rows: pl.DataFrame, split_bonus: pl.DataFrame) -> dict[int, list[date]]:
+    """Days where the exchange's published prev_close differs from our previous raw close by
+    more than GAP_TOL, with no split or bonus ex-dated in between: a corporate action (or a
+    dividend adjustment) our adjustment does not know about."""
+    gaps = (
+        rows.sort("security_id", "trade_date")
+        .with_columns(
+            pl.col("close").shift(1).over("security_id").alias("_pc"),
+            pl.col("trade_date").shift(1).over("security_id").alias("_pd"),
+        )
+        .filter(
+            pl.col("_pc").is_not_null()
+            & (pl.col("prev_close") > 0)
+            & ((pl.col("prev_close") / pl.col("_pc") - 1).abs() > GAP_TOL)
+        )
+        .select("security_id", "trade_date", "_pd")
+    )
+    explained: dict[int, list[date]] = defaultdict(list)
+    for sid, _, ex, _, _ in split_bonus.iter_rows():
+        explained[sid].append(ex)
+    out: dict[int, list[date]] = defaultdict(list)
+    for sid, d, prev in gaps.iter_rows():
+        if not any(prev < ex <= d for ex in explained.get(sid, ())):
+            out[int(sid)].append(d)
+    return dict(out)
+
+
 def _step_prices(ctx: _Ctx) -> None:
     raw = ctx.store.as_of("bhavcopy", ctx.cutoff)
     if raw.height == 0:
@@ -310,35 +468,26 @@ def _step_prices(ctx: _Ctx) -> None:
         .with_columns(pl.when(pl.col("series") == "EQ").then(0).otherwise(1).alias("_p"))
         .sort("security_id", "trade_date", "_p")
         .unique(subset=["security_id", "trade_date"], keep="first", maintain_order=True)
-        .select("security_id", "trade_date", "series", "open", "high", "low", "close", "volume")
+        .select(
+            "security_id",
+            "trade_date",
+            "series",
+            "open",
+            "high",
+            "low",
+            "close",
+            "prev_close",
+            "volume",
+        )  # fmt: skip
     )
     if rows.height == 0:
         raise _Skip("no bhavcopy rows map to known securities")
-
-    split_bonus = pl.DataFrame(
-        schema={
-            "security_id": pl.Int64,
-            "action_type": pl.String,
-            "ex_date": pl.Date,
-            "ratio_new": pl.Int64,
-            "ratio_old": pl.Int64,
-        }
-    )
-    corp = ctx.store.as_of("corp_actions", ctx.cutoff)
-    if corp.height:
-        ctx.actions = _map_actions(ctx, latest_actions(corp))
-        split_bonus = (
-            ctx.actions.filter(
-                pl.col("action_type").is_in(["split", "bonus"])
-                & (pl.col("ratio_new") > 0)
-                & (pl.col("ratio_old") > 0)
-            )
-            .select(split_bonus.columns)
-            .unique(subset=["security_id", "action_type", "ex_date"], keep="first")
-        )
-    ctx.prices = adjust_prices(rows, split_bonus, ctx.today)
-    ctx.asof = ctx.prices["trade_date"].max()
-    ctx.result.asof = ctx.asof
+    asof = rows["trade_date"].max()
+    split_bonus = _split_bonus(_corp(ctx))
+    ctx.gaps = _unexplained_gaps(rows, split_bonus)
+    # adjust as of the newest price date, not today: an ex-date after it must not touch it
+    ctx.prices = adjust_prices(rows.drop("prev_close"), split_bonus, asof)
+    ctx.asof = ctx.result.asof = asof
 
     tri = ctx.store.as_of("nifty500_tri", ctx.cutoff)
     ctx.tri = {
@@ -493,12 +642,26 @@ def _report_weighting(ctx: _Ctx, ids: list[int], values: dict[int, float], rets:
     _write_report(ctx, "weighting", payload)
 
 
-def _report_tax(ctx: _Ctx) -> None:
-    book = _need_book(ctx)
-    fy = fy_start_year(ctx.today)
+CARRY_YEARS = 8  # a loss may be carried forward for 8 assessment years
+
+
+def tax_payload(book: ledger.Book, tax, today: date) -> dict:
+    """Current-FY tax figures. Losses are carried forward by chaining `compute_fy` from the
+    earliest year in the book (at most CARRY_YEARS back); if an earlier year cannot be
+    computed the carry-forward restarts at 0 and `carry_forward_note` says so."""
+    fy = fy_start_year(today)
+    first = min((fy_start_year(sl.sold_on) for sl in book.slices), default=fy)
+    carry, note = CarryForward(), None
+    for year in range(max(first, fy - CARRY_YEARS), fy):
+        try:
+            carry = compute_fy(
+                book.realized_gains(*fy_bounds(year)), tax, year, carry
+            ).carry_forward_out
+        except (TaxScopeError, ConfigError) as exc:
+            carry, note = CarryForward(), f"FY {year}: {exc}; carry-forward restarted at 0"
     gains = book.realized_gains(*fy_bounds(fy))
-    t = compute_fy(gains, ctx.cfg.tax, fy)
-    ctx.tax = {
+    t = compute_fy(gains, tax, fy, carry)
+    out = {
         "fy": fy,
         "realized_st": sum(g.amount for g in gains if g.kind == "short"),
         "realized_lt": sum(g.amount for g in gains if g.kind == "long"),
@@ -506,13 +669,30 @@ def _report_tax(ctx: _Ctx) -> None:
         "ltcg_limit": t.exemption_limit,
         "est_tax": t.total_tax,
         "carry_forward": asdict(t.carry_forward_out),
+        "brought_forward": asdict(carry),
         "speculative_income": t.speculative_income,
         "needs_slab": t.needs_slab,
     }
+    if note:
+        out["carry_forward_note"] = note
+    return out
+
+
+def _report_tax(ctx: _Ctx) -> None:
+    ctx.tax = tax_payload(_need_book(ctx), ctx.cfg.tax, ctx.today)
     _write_report(ctx, "tax", ctx.tax)
 
 
+ANALYTICS_KINDS = ("holdings", "risk", "factors", "weighting", "tax")
+
+
 def _step_analytics(ctx: _Ctx) -> None:
+    # a re-run on the same date must not leave rows of an earlier run next to fresh ones
+    marks = ", ".join("?" for _ in ANALYTICS_KINDS)
+    ctx.con.execute(
+        f"DELETE FROM reports WHERE asof_date = ? AND kind IN ({marks})",
+        [ctx.asof, *ANALYTICS_KINDS],
+    )
     _need_book(ctx)
     _need_prices(ctx)
     pos = _positions(ctx)
@@ -520,6 +700,12 @@ def _step_analytics(ctx: _Ctx) -> None:
         raise _Skip("no holdings")
     notes: list[str] = []
     errors: list[str] = []
+    flagged = [str(p["symbol"] or p["security_id"]) for p in pos if p["security_id"] in ctx.gaps]
+    if flagged:
+        notes.append(
+            "possible unadjusted corporate action, excluded from DRAWDOWN, RISK_SHIFT and "
+            f"scoring: {', '.join(flagged)}"
+        )
 
     def sub(name: str, fn: Callable[[], str | None]) -> None:
         try:
@@ -597,20 +783,16 @@ def _rule_holdings(
     for sid in sids:
         dates, closes = series.get(sid, ([], []))
         since, idx = [], []
-        if ctx.tri:
+        gap_days = ctx.gaps.get(sid, ())
+        if ctx.tri and not any(g >= first[sid] for g in gap_days):  # a gap since purchase
             for d, c in zip(dates, closes, strict=True):
                 if d >= first[sid] and d in ctx.tri:
                     since.append(c)
                     idx.append(ctx.tri[d])
+        if any(g >= ctx.asof - timedelta(days=GAP_RISK_DAYS) for g in gap_days):
+            closes = []  # not evaluated: the volatility history has an unexplained jump
         out.append(
-            rules.Holding(
-                sid,
-                tickers[sid] or "",
-                since,
-                idx,
-                tuple((stages or {}).get(sid, ())),
-                closes,
-            )
+            rules.Holding(sid, tickers[sid], since, idx, tuple((stages or {}).get(sid, ())), closes)
         )
     return out
 
@@ -625,36 +807,40 @@ def _step_alerts(ctx: _Ctx) -> None:
     sids = sorted({lot.security for lot in lots})
     tickers = {sid: _ticker(ctx, sid) for sid in sids}
     stages = _stages(ctx)
-    holdings = [
-        replace(h, ticker=tickers[h.security_id] or "?")
-        for h in _rule_holdings(ctx, sids, tickers, stages)
-    ]
+    # subject None when a symbol is missing or fails Telegram's check (never "" or "?")
+    holdings = _rule_holdings(ctx, sids, tickers, stages)
     results: list[rules.RuleResult] = []
+
+    def add(result: rules.RuleResult) -> None:
+        if result.evaluated:  # a rule that saw nothing must not start its shadow clock
+            results.append(result)
+
     if ctx.prices is not None and ctx.tri:
-        results.append(rules.drawdown_rule(holdings, cfg.rules.alerts))
+        add(rules.drawdown_rule(holdings, cfg.rules.alerts))
     if ctx.prices is not None:
-        results.append(rules.risk_shift_rule(holdings, cfg.rules.alerts))
+        add(rules.risk_shift_rule(holdings, cfg.rules.alerts))
     if stages is not None:
-        results.append(rules.surveillance_rule(holdings))
-    results.append(
+        add(rules.surveillance_rule(holdings))
+    add(
         rules.ltcg_soon_rule(
             lots, {s: t for s, t in tickers.items() if t}, today, cfg.tax, cfg.rules.alerts
         )
     )
     if ctx.tax is not None:
-        results.append(
+        add(
             rules.ltcg_headroom_rule(
                 ctx.tax["ltcg_used"], ctx.tax["ltcg_limit"], ctx.tax["fy"], cfg.rules.alerts
             )
         )
-    if ctx.actions is not None:
+    if _corp(ctx) is not None:
         events = {
             (sid, kind, ex): rules.CorporateEvent(sid, tickers[sid], ex, kind)
-            for sid, kind, ex in ctx.actions.select("security_id", "action_type", "ex_date")
+            for sid, kind, ex in _corp(ctx)
+            .select("security_id", "action_type", "ex_date")
             .filter(pl.col("security_id").is_in(sids) & (pl.col("ex_date") >= today))
             .iter_rows()
         }
-        results.append(rules.ca_ahead_rule(list(events.values()), today, cfg.rules.alerts))
+        add(rules.ca_ahead_rule(list(events.values()), today, cfg.rules.alerts))
     ctx.result.fired = engine.process(
         ctx.con,
         results,
@@ -688,11 +874,13 @@ def _step_scoring(ctx: _Ctx) -> None:
                 "SELECT DISTINCT security_id FROM alerts WHERE security_id IS NOT NULL"
             ).fetchall()
         ]
+        # opens up to an unexplained corporate-action gap are not comparable: left unresolved
         opens = {
             (s, d): o
             for s, d, o in prices.filter(pl.col("security_id").is_in([*alert_sids, etf_sid]))
             .select("security_id", "trade_date", "open")
             .iter_rows()
+            if not (s in ctx.gaps and d <= max(ctx.gaps[s]))
         }
         present = ctx.store.partitions("bhavcopy")
         start = min([present[0], earliest.astimezone(IST).date()]) if present else ctx.today
@@ -725,6 +913,8 @@ _STEPS = (
 
 
 def _run_step(ctx: _Ctx, name: str, fn: Callable[[_Ctx], None]) -> str:
+    ctx.alerted = False
+    key, failure = f"PORTFOLIO_FAILED:{name}", None
     try:
         fn(ctx)
         detail = "ok"
@@ -734,6 +924,12 @@ def _run_step(ctx: _Ctx, name: str, fn: Callable[[_Ctx], None]) -> str:
         detail = f"ok ({note})"
     except Exception as exc:
         detail = f"error:{exc!r}"
+        failure = detail
+    with suppress(Exception):
+        subject = name.upper() if _SUBJECT.match(name.upper()) else None
+        message = AlertMessage("red", "PORTFOLIO_FAILED", subject)
+        # ledger and holdings-file errors already raised LEDGER_INVALID: no second alert
+        _edge(ctx, key, None if failure is None or ctx.alerted else failure, message)
     with suppress(Exception):  # a failed log write must not stop the remaining steps
         ctx.con.execute(
             "INSERT INTO run_log VALUES (?, ?, ?, ?, ?, ?)",
@@ -750,6 +946,7 @@ def run_portfolio(
     cfg: Configs,
     now: datetime,
     notifier: run_alerts.Notifier | None = None,
+    run_id: str | None = None,
 ) -> PortfolioResult:
     """Run the six portfolio steps. Never raises for a step failure; see the module doc.
 
@@ -757,6 +954,11 @@ def run_portfolio(
     `alert_scoring.MIGRATIONS`); the evening run migrates them."""
     now = require_aware(now)
     ctx = _Ctx(con, Path(root), store, cfg, now, notifier, now.astimezone(IST).date())
+    if run_id:
+        ctx.run_id = run_id
+    # reports are dated by the newest bhavcopy day (the ledger step needs it before prices)
+    days = [d for d in store.partitions("bhavcopy") if d <= ctx.today]
+    ctx.asof = max(days) if days else ctx.today
     for name, fn_name in _STEPS:
         _run_step(ctx, name, globals()[fn_name])  # looked up per call so tests can patch a step
     ctx.result.asof = ctx.asof
