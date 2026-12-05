@@ -4,7 +4,9 @@ The broker quantity is compared with the quantity *credited* to the demat on `as
 buy (T+1) or a corporate-action credit that is booked but not yet in the demat is never a
 false alarm. It shows up as `pending_qty` instead. A mismatch means the ledger needs a look.
 
-The book should hold entries up to `as_of`; later sells would already have reduced its lots.
+The book must hold entries up to `as_of` only (later sells would already have reduced its
+lots), so a book with a trade after `as_of` raises. The broker quantity must be the demat
+(CDSL) quantity, excluding T1 shares; app holdings that include T1 give false mismatches.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ class Mismatch:
 
 def reconcile(book: Book, holdings: Sequence[BrokerHolding], as_of: date) -> list[Mismatch]:
     """Keys where the broker quantity differs from the ledger's credited quantity on as_of."""
+    if book.trades and max(t[0] for t in book.trades) > as_of:
+        raise ValueError(f"book has trades after {as_of}; build it from entries up to as_of")
     broker: dict[tuple[int, str], int] = {}
     for h in holdings:
         if h.as_of != as_of:

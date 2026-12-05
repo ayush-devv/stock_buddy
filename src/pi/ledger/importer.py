@@ -5,9 +5,14 @@ parsing is strict: any problem raises TradeImportError naming the physical line,
 is returned for a file with an error (no partial imports). Money is Decimal, parsed from the
 string, never float. Unknown columns are rejected so a typo cannot silently change a default.
 
-`charges` in the trades template are the allowable charges and **must exclude STT** (STT goes
-in `stt` and never enters cost). Put `dp_charge` on one sell row per stock, demat and day.
-A blank `credit_date` on a BUY means the next trading day (T+1, skipping weekends and holidays).
+`charges_ex_stt` in the trades template are the allowable charges and **must exclude STT**
+(STT goes only in `stt`, which is required and never enters cost; do not paste a broker total
+into `charges_ex_stt`). Put `dp_charge` on one sell row per stock, demat and day; a BUY with a
+dp_charge, or a SELL with a credit_date, raises rather than being dropped.
+A blank `credit_date` on a BUY means the settlement date: T+2 trading days for trades before
+27 Jan 2023, T+1 from then on (skipping weekends and holidays).
+Opening-lot `cost` is the **total** lot cost (not per share), including allowable buy charges
+and excluding STT.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from pi.refdata.calendar import expected_trading_days
 
 IsinLookup = Callable[[str], int | None]
 
-TRADE_COLS = ["trade_date", "symbol", "isin", "side", "qty", "price", "charges", "stt"]
+TRADE_COLS = ["trade_date", "symbol", "isin", "side", "qty", "price", "charges_ex_stt", "stt"]
 TRADE_COLS += ["dp_charge", "demat"]  # credit_date is optional
 HOLDING_COLS = ["as_of", "isin", "symbol", "qty", "demat"]
 OPENING_COLS = ["isin", "demat", "qty", "cost", "acquired", "entered"]
@@ -107,8 +112,14 @@ def _security(n: int, row: dict[str, str], isin_to_id: IsinLookup) -> int:
     return sid
 
 
-def _next_trading_day(d: date, holidays: frozenset[date]) -> date:
-    return expected_trading_days(d + timedelta(days=1), d + timedelta(days=15), holidays)[0]
+T1_FROM = date(2023, 1, 27)  # equity settlement moved from T+2 to T+1 on this date
+
+
+def _settlement_date(d: date, holidays: frozenset[date]) -> date | None:
+    """T+2 (before 27 Jan 2023) or T+1 trading day after d; None if no trading day within 60d."""
+    days = expected_trading_days(d + timedelta(days=1), d + timedelta(days=60), holidays)
+    k = 1 if d >= T1_FROM else 2
+    return days[k - 1] if len(days) >= k else None
 
 
 def load_trades(
@@ -124,19 +135,27 @@ def load_trades(
             raise TradeImportError(f"line {n}: side must be BUY or SELL, got {row['side']!r}")
         qty = _int(n, row, "qty")
         price = _money(n, row, "price", positive=True)
-        charges = _money(n, row, "charges", positive=False, blank_ok=True)
-        stt = _money(n, row, "stt", positive=False, blank_ok=True)
+        charges = _money(n, row, "charges_ex_stt", positive=False)
+        stt = _money(n, row, "stt", positive=False)
         dp = _money(n, row, "dp_charge", positive=False, blank_ok=True)
         demat = _text(n, row, "demat")
         if side == "SELL":
+            if row.get("credit_date"):
+                raise TradeImportError(f"line {n}: credit_date is not allowed on a SELL")
             out.append(Sell(sid, demat, trade_date, qty, price, charges, dp, stt))
             continue
+        if dp:
+            raise TradeImportError(f"line {n}: dp_charge belongs on a SELL, not a BUY")
         if row.get("credit_date"):
             credit = _date(n, row, "credit_date")
             if credit < trade_date:
                 raise TradeImportError(f"line {n}: credit_date {credit} is before trade_date")
         else:
-            credit = _next_trading_day(trade_date, holidays)
+            credit = _settlement_date(trade_date, holidays)
+            if credit is None:
+                raise TradeImportError(
+                    f"line {n}: no trading day after {trade_date}; check holidays"
+                )
         out.append(Buy(sid, demat, trade_date, qty, price, charges, credit, stt))
     return out
 

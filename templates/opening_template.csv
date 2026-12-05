@@ -1,0 +1,8 @@
+isin,demat,qty,cost,acquired,entered
+# One row per lot that predates your tradebook. Dates are YYYY-MM-DD.
+# cost is the TOTAL cost of the lot (not per share): qty x price plus allowable buy charges
+# (brokerage, exchange and SEBI fees, stamp duty, GST), EXCLUDING STT.
+# acquired = trade date (holding period runs from here); entered = date the shares reached the demat.
+# Lines starting with # are ignored: delete these examples.
+# INE009A01021,groww,7,10500.55,2023-01-02,2023-01-03
+# INE002A01018,groww,3,7250.00,2022-11-14,2022-11-16
