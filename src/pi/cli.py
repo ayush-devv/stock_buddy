@@ -128,6 +128,12 @@ def run(
         typer.echo(f"pi run: invalid config: {exc}", err=True)
         raise typer.Exit(code=pipeline.EXIT_FAILED) from exc
 
+    for r in result.ingested:
+        typer.echo(f"inbox: {r.name} -> {r.status} ({r.fmt}, {r.trade_date})")
+    for q in result.quarantined:
+        typer.echo(f"inbox: QUARANTINED {q}", err=True)
+    if result.quarantined:
+        typer.echo("  see data/quarantine/ (each file has a .reason.txt)", err=True)
     processed = ", ".join(d.isoformat() for d in result.processed) or "none"
     typer.echo(f"status: {result.status}; processed: {processed}")
     typer.echo(f"clean streak: {result.streak} / {pipeline.STREAK_TARGET}")

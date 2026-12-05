@@ -121,9 +121,12 @@ Everything in this phase writes **outside `docs/`**, so it needs your go-ahead.
   - Every alert is recorded in the `alerts` table, even when it can't be delivered. The same alert isn't re-sent within 20 hours.
   - `pi notify-test` sends 🟡 TEST.
   - Tests use an in-memory keyring and block all network access.
-- **Not yet built:**
-  - WP 1.2, the parsers, which need F1–F3.
-  - Until WP 1.2, `pi run` only processes data already in the store.
+- **WP 1.2: built, but provisional until real files are checked** (2026-12-05; `pi.ingest.parsers`, `pi.ingest.inbox`):
+  - **Parsers:** UDiFF bhavcopy (CM segment only), legacy bhavcopy, and the MTO delivery file, zipped or plain. The format is detected from the file's contents, not its name.
+  - **Strict checks:** required columns, one trade date (MTO's two header dates must agree), sane prices, deliverable ≤ traded, no duplicate rows, and at least 1,000 rows, so a truncated file is refused.
+  - **Inbox:** every `pi run` ingests `data/inbox/` first. Good files go to `data/processed/YYYY/MM/`. Bad ones go to `data/quarantine/` with a `.reason.txt`, and a 🔴 DATA_INVALID alert fires. A byte-identical re-download, or a zipped copy of the same file, is a duplicate. Nothing is ever deleted or overwritten.
+  - **Golden files:** put real files in `tests/fixtures/` and `tests/test_golden_files.py` parses each one with the real 1,000-row floor.
+  - The parsers were written from NSE's published layouts. The MTO layout (7 fields per record-20 row, including series) is the one I'm least sure of.
 - **Install the schedule only once you start dropping files.** Before that, every evening sends 🔴 NO_DATA.
 
 ### 1b: ledger, tax and guard (about 95 h). Runs during the 60-day count.

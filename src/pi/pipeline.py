@@ -26,6 +26,8 @@ import duckdb
 
 from pi.alerts import run_alerts
 from pi.config import load_all
+from pi.ingest.inbox import process_inbox
+from pi.ingest.parsers import MIN_ROWS
 from pi.refdata import securities
 from pi.refdata.calendar import clean_streak, missing_days, trading_days
 from pi.store import db
@@ -78,6 +80,8 @@ class RunResult:
     streak: int = 0
     message: str = ""
     alert: str | None = None  # what happened to the run alert, if one fired
+    ingested: list = field(default_factory=list)  # inbox files stored or duplicate
+    quarantined: list[str] = field(default_factory=list)  # "name: reason"
 
     @property
     def exit_code(self) -> int:
@@ -194,6 +198,7 @@ def run(
     now: datetime | None = None,
     force_date: date | None = None,
     notifier: run_alerts.Notifier | None = None,
+    min_rows: int = MIN_ROWS,
 ) -> RunResult:
     """Run the evening pipeline for every pending trade date (or just `force_date`).
 
@@ -214,6 +219,10 @@ def run(
             db.migrate(con, "refdata", securities.MIGRATIONS, now)
             db.migrate(con, "alerts", run_alerts.MIGRATIONS, now)
             run_id = uuid4().hex
+            inbox = process_inbox(paths.data_dir, store, now, min_rows)
+            if inbox:
+                _log(con, run_id, None, "inbox", now, [r.__dict__ for r in inbox])
+            quarantined = [r for r in inbox if r.status == "quarantined"]
             present = set(store.partitions("bhavcopy"))
             try:
                 result = _pending(con, store, holidays, present, now, run_id, force_date)
@@ -225,6 +234,11 @@ def run(
             message = run_alerts.for_run(result.status, first_missing)
             if message is not None:
                 result.alert = run_alerts.fire(con, message, notifier, now)
+            if quarantined:
+                result.quarantined = [f"{r.name}: {r.detail}" for r in quarantined]
+                bad = run_alerts.AlertMessage("red", "DATA_INVALID")
+                run_alerts.fire(con, bad, notifier, now)
+            result.ingested = [r for r in inbox if r.status != "quarantined"]
             result.streak = _summarise(con, store, holidays, present, now)
             db.set_state(con, "last_run_status", result.status, now)
             db.set_state(con, "last_run_at", now.isoformat(), now)
