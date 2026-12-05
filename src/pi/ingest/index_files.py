@@ -6,7 +6,9 @@ Strict like pi.ingest.parsers: anything unexpected raises `ParseError` so the in
 quarantines the file with the reason.
 
 A download holds many days. `parse` returns one `Parsed` per date (source `nifty500_price`
-or `nifty500_tri`); every `Parsed.content` is the whole file's bytes (the inbox handles that).
+or `nifty500_tri`); each `Parsed.content` is the header line plus that day's own line, so
+re-downloading an overlapping window dedupes unchanged days. Holiday rows (all values blank
+or `-`) are skipped.
 Only NIFTY 500 is accepted. The index name comes from an "Index Name" column, else from the
 filename (the part before "_Historical", else before the first "_").
 """
@@ -86,6 +88,8 @@ def _float(text: str | None, label: str, line: int, fmt: str, *, optional: bool)
         raise ParseError(f"{fmt}: row {line}: bad {label} {text!r}") from None
     if not math.isfinite(v):
         raise ParseError(f"{fmt}: row {line}: non-finite {label} {text!r}")
+    if optional and v == 0:
+        return None  # older history writes 0 for a missing open/high/low
     return v
 
 
@@ -111,9 +115,23 @@ def parse(content: bytes, filename: str) -> list[Parsed]:
         raise ParseError(f"index file: no close or total-returns column; found {df.columns[:12]}")
     fmt = source
 
-    # The index: the column (every row) if present, else the filename. Must be NIFTY 500.
+    lines = _text(content).splitlines()
+    raw_lines = [ln for ln in lines[1:] if ln.strip()]  # polars skips empty lines too
+    if len(raw_lines) != df.height:
+        raise ParseError(f"{fmt}: cannot match {df.height} records to {len(raw_lines)} lines")
+    header = lines[0]
+    # Blank (e.g. Excel-style ",,,,") rows are dropped before anything else is looked at.
+    records = [
+        (rec, raw)
+        for rec, raw in zip(df.iter_rows(named=True), raw_lines, strict=True)
+        if any((v or "").strip() for v in rec.values())
+    ]
+
+    # The index: the column (every non-blank row) if present, else the filename.
     if "index_name" in cols:
-        names = {v.strip() for v in df.get_column(cols["index_name"]).fill_null("").to_list()}
+        names = {(rec[cols["index_name"]] or "").strip() for rec, _ in records} - {""}
+        if not names:
+            raise ParseError(f"{fmt}: no index name (Index Name column is blank)")
     else:
         name = _index_name(filename)
         if name is None:
@@ -123,15 +141,16 @@ def parse(content: bytes, filename: str) -> list[Parsed]:
     if bad:
         raise ParseError(f"{fmt}: unsupported index {bad[0]!r}; only NIFTY 500 is accepted")
 
+    value_fields = ("tri",) if source == "nifty500_tri" else ("open", "high", "low", "close")
     rows: list[tuple] = []
-    seen: set[date] = set()
-    for line, rec in enumerate(df.iter_rows(named=True), start=2):
-        if not any((v or "").strip() for v in rec.values()):
-            continue  # blank line
+    row_lines: dict[date, str] = {}
+    for line, (rec, raw) in enumerate(records, start=2):
         d = _date(rec[cols["date"]] or "", line, fmt)
-        if d in seen:
+        if all((rec[cols[k]] or "").strip() in _BLANK for k in value_fields if k in cols):
+            continue  # holiday or no-data row
+        if d in row_lines:
             raise ParseError(f"{fmt}: duplicate date {d}")
-        seen.add(d)
+        row_lines[d] = raw
         if source == "nifty500_tri":
             tri = _float(rec[cols["tri"]], "total returns index", line, fmt, optional=False)
             if tri <= 0:  # type: ignore[operator]
@@ -163,6 +182,7 @@ def parse(content: bytes, filename: str) -> list[Parsed]:
     schema = {k: pl.Date if k == "trade_date" else pl.Float64 for k in names_}
     out = []
     for row in sorted(rows, key=lambda r: r[0]):
+        day_content = f"{header}\n{row_lines[row[0]]}\n".encode()
         frame = _canonical(source, pl.DataFrame([row], schema=schema, orient="row"))
-        out.append(Parsed(source, fmt, row[0], frame, content))
+        out.append(Parsed(source, fmt, row[0], frame, day_content))
     return out

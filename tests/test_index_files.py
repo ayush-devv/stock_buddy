@@ -28,7 +28,8 @@ def test_price_file_gives_one_parsed_per_date() -> None:
     out = ix.parse(PRICE.encode(), PR_NAME)
     assert [x.trade_date for x in out] == [date(2026, 11, d) for d in (3, 4, 5)]
     assert {(x.source, x.fmt) for x in out} == {("nifty500_price", "nifty500_price")}
-    assert all(x.content == PRICE.encode() for x in out)
+    header, *days = PRICE.splitlines()
+    assert [x.content for x in out] == [f"{header}\n{d}\n".encode() for d in days]
     assert out[1].frame.row(0, named=True) == {
         "trade_date": date(2026, 11, 4),
         "open": 22050.75,
@@ -148,3 +149,39 @@ def test_zipped_file_through_read_bytes(tmp_path: Path) -> None:
     content = p.read_bytes(z)
     assert content == PRICE.encode()
     assert len(ix.parse(content, PR_NAME)) == 3
+
+
+def test_holiday_rows_are_skipped_but_missing_close_raises() -> None:
+    text = (
+        "Date,Open,High,Low,Close\n03-Nov-2026,-,-,-,-\n04-Nov-2026,10,12,9,11\n05-Nov-2026,,,,\n"
+    )
+    (x,) = ix.parse(text.encode(), PR_NAME)
+    assert x.trade_date == date(2026, 11, 4)
+    (t,) = ix.parse(b"Date,TRI\n03-Nov-2026,-\n04-Nov-2026,7\n", TR_NAME)
+    assert t.frame["tri"].to_list() == [7.0]
+    with pytest.raises(p.ParseError, match="close"):
+        ix.parse(b"Date,Open,High,Low,Close\n03-Nov-2026,10,12,9,-\n", PR_NAME)
+    with pytest.raises(p.ParseError, match="no data rows"):
+        ix.parse(b"Date,Close\n03-Nov-2026,-\n", PR_NAME)
+
+
+def test_zero_open_high_low_is_missing_but_zero_close_raises() -> None:
+    (x,) = ix.parse(b"Date,Open,High,Low,Close\n03-Nov-2026,0,0,0,100\n", PR_NAME)
+    assert x.frame.row(0) == (date(2026, 11, 3), None, None, None, 100.0)
+    with pytest.raises(p.ParseError, match="close"):
+        ix.parse(b"Date,Open,High,Low,Close\n03-Nov-2026,0,0,0,0\n", PR_NAME)
+
+
+def test_blank_trailing_rows_with_index_name_column() -> None:
+    text = "Index Name,Date,Close\nNIFTY 500,03-Nov-2026,10\n,,\n,,\n"
+    (x,) = ix.parse(text.encode(), "x.csv")
+    assert x.trade_date == date(2026, 11, 3)
+    with pytest.raises(p.ParseError, match="no index name"):
+        ix.parse(b"Index Name,Date,Close\n,03-Nov-2026,10\n", PR_NAME)
+
+
+def test_overlapping_downloads_give_identical_day_content() -> None:
+    a = {x.trade_date: x.content for x in ix.parse(PRICE.encode(), PR_NAME)}
+    lines = PRICE.splitlines()
+    b = {x.trade_date: x.content for x in ix.parse("\n".join(lines[:3]).encode(), PR_NAME)}
+    assert b and all(a[d] == c for d, c in b.items())
