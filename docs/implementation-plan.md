@@ -360,7 +360,34 @@ These are built in parallel by three coding agents, each in its own git worktree
 | **C3 models and metrics** (3.6) | `src/pi/model/train.py`, `src/pi/model/metrics.py`, tests | `linear` (standardised logistic regression) and `gbt` (HistGradientBoosting: depth 3, lr 0.05, 200 iterations, seed 0). Time-aware Platt calibration: fit on the first 80% of train dates, calibrate on the last 20%, then refit. `evaluate(panel, folds, kind, cost)` gives auc, auc_ci_lower, brier_skill and brier_skill_ci_lower (month-block bootstrap, seeded), decile_spread, decile_spread_after_costs, and a decile_edge_table. Also `deflated_sharpe(...)` (Bailey and López de Prado) and `pbo(matrix)` (CSCV). Pure: no data access. |
 | **C4 gate** (3.7) | `src/pi/research/gate.py`, tests; may **append** one migration step and a public append helper to `src/pi/research/harness.py` | `check_criteria(spec, wf, lockbox)` → Verdict(passed, state PAPER/FAILED, reasons). Every `gate_spec` criterion is checked, including the leakage alarm and `auc_ci_lower_gt` when set; a missing metric fails. `run_gate_once(root, wf, compute_lockbox_metrics, now)` runs the harness preflight, then **burns the seal before** reading the lockbox, so a crash still counts as the one look. It computes, records the verdict in `gate_verdicts`, and refuses a second run. Agents never run shell commands containing "gate evaluate". |
 
-**Wave 2** (after review): one agent wires readers, adjustment, the ledger import, analytics, alerts, the guard and scoring into `pi run`, and adds holdings, risk and tax pages to the dashboard (B6).
+**Wave 2 (B6), planned 2026-12-06:** two agents with disjoint files, then one reviewer.
+
+- **W2a, portfolio run.** Owns `src/pi/portfolio_run.py` and `tests/test_portfolio_run.py`, plus a one-line hook in `pipeline.py`.
+  - After the daily steps, `run_portfolio(con, root, store, cfg, now, notifier)` runs each step below. Every step is independent and guarded: missing inputs give "skipped: <reason>" in `run_log`, and an error is logged and alerted. A step never fails the core run.
+  - **Steps:**
+    1. load `data/ledger/{opening,trades}*.csv` with `pi.ledger.importer` and build the book;
+    2. reconcile against the newest `data/ledger/holdings*.csv`; a mismatch sends 🔴 HOLDINGS_MISMATCH;
+    3. load the latest corporate actions (`adjust.latest_actions`), mapping symbols to IDs via refdata, and build adjusted bhavcopy price histories as of today;
+    4. compute analytics: weights, risk contributions, factor exposure, weighting suggestions, and NIFTY 500 TRI comparisons;
+    5. run the alert rules (drawdown, surveillance from the latest lists, risk shift, LTCG soon and headroom, corporate actions ahead) through `alerts.engine.process`;
+    6. resolve alert scoring.
+  - **Output:** a `reports` table (component "reports") with `asof_date DATE, kind VARCHAR, payload_json VARCHAR, created_at TIMESTAMPTZ`, primary key (asof_date, kind).
+  - **Kinds and payloads (JSON):**
+    - `holdings`: [{security_id, symbol, qty, credited_qty, value, weight, cost, unrealised}];
+    - `risk`: {vol, contribution{sid}, shrinkage, concentration{…}};
+    - `factors`: {factor: {portfolio, benchmark, active, coverage, flagged}};
+    - `weighting`: {method, rows[{sid, current_w, target_w, diff_inr, actionable, exceeds_cap}], note} or {skipped};
+    - `tax`: {fy, realized_st, realized_lt, ltcg_used, ltcg_limit, est_tax, carry_forward};
+    - `reconcile`: {as_of, mismatches[…]};
+    - `alert_precision`: [RuleScore…].
+  - `pi.portfolio_run` sits between `pi.pipeline` and the engines in the layering contract.
+- **W2b, CLI and dashboard.** Owns `src/pi/cli.py`, `src/pi/ops/secrets.py` (adds `kite_api_key` and `kite_access_token`), `src/pi/ui/app.py`, `src/pi/ui/queries.py`, and tests.
+  - **Commands:**
+    - `pi backfill --symbols FILE --from --to`, which runs `run_backfill` with the Keychain token;
+    - `pi seal-lockbox [--force]`;
+    - `pi gate evaluate --trial ID`, for the user only (agents never run it);
+    - `pi ledger check`, which validates the CSVs and prints problems.
+  - **Dashboard tabs** read `reports`: Holdings & tax, Risk & factors, Weighting (advisory), Reconciliation, and Alert precision. Each shows "no data yet" when a report is missing.
 
 **Review:** one Opus reviewer per track. Must-fix items go back to the authoring agent.
 

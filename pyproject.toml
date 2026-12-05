@@ -64,6 +64,7 @@ type = "layers"
 layers = [
     "pi.cli",
     "pi.pipeline | pi.ui",
+    "pi.portfolio_run",
     "pi.alerts | pi.evaluate",
     "pi.decide",
     "pi.research",
