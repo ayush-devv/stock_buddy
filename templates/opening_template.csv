@@ -3,6 +3,9 @@ isin,demat,qty,cost,acquired,entered
 # cost is the TOTAL cost of the lot (not per share): qty x price plus allowable buy charges
 # (brokerage, exchange and SEBI fees, stamp duty, GST), EXCLUDING STT.
 # acquired = trade date (holding period runs from here); entered = date the shares reached the demat.
+# qty and cost are AS ORIGINALLY BOUGHT. Splits and bonuses after `acquired` are applied
+# automatically from the corporate-actions list, so do NOT enter today's post-split quantity
+# for an old lot: that would count the split twice (reconcile would then show a mismatch).
 # Lines starting with # are ignored: delete these examples.
 # INE009A01021,groww,7,10500.55,2023-01-02,2023-01-03
 # INE002A01018,groww,3,7250.00,2022-11-14,2022-11-16

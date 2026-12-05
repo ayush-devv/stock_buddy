@@ -391,6 +391,34 @@ These are built in parallel by three coding agents, each in its own git worktree
 
 **Review:** one Opus reviewer per track. Must-fix items go back to the authoring agent.
 
+**Status 2026-12-06: Tracks B and C are ✅ code-complete on synthetic data** (695 tests, 3 import contracts kept).
+- **Wave 1** (B2–B5, C1–C4) was reviewed twice. All the must-fixes are in, among them: corporate-action duplicates compounding, one bad row quarantining a whole file, look-ahead from range filenames, ASM LT and ST sharing a source, sealing after a failed backfill, re-sealing burned data, the bootstrap on overlapping labels, and decile ties.
+- **Wave 2** (W2a portfolio run, W2b CLI and dashboard) was reviewed once and its 15 findings were fixed:
+  - an invalid ticker no longer stalls the alert queue;
+  - `PORTFOLIO_FAILED` is now alerted;
+  - splits and bonuses from the corporate-actions list now reach the book;
+  - prices are adjusted as of asof, not today;
+  - an unexplained `prev_close` gap now excludes the stock from DRAWDOWN, RISK_SHIFT and scoring;
+  - empty rule results no longer start shadow clocks;
+  - holdings-mismatch, ledger and failure alerts are now edge-triggered by fingerprint;
+  - tax carry-forward is now chained across years;
+  - the newest holdings file is now picked by `as_of`;
+  - `pi ledger check` now builds the book;
+  - `pi seal-lockbox` now asks for confirmation.
+- **`pi gate evaluate` refuses unconditionally** while `COMPUTE_WIRED = False`. Lockbox metric computation (scoring the frozen model on the sealed copy) is still unwired. This is on purpose: the gate burns the seal before it computes, so it has no override.
+- **Still provisional until your files arrive.** Every reader stays provisional until a real file passes `tests/test_golden_files.py`.
+- **You still need to:**
+  1. Add the NSE 2026 holidays to `calendar.yaml` (F0).
+  2. Drop sample files: bhavcopy, MTO, a split day with the corporate-actions CSV, the NIFTY 500 price and TRI history, and the ASM, GSM and ESM lists (F1–F4).
+  3. Fill `data/ledger/` from the templates in `templates/`. The opening `qty` is the quantity *as originally bought*. Splits are applied only if the corporate-actions list you drop covers their ex-dates.
+  4. Freeze `gate_spec.yaml`. Set `block_months: 4` or more, set `auc_ci_lower_gt: 0.5`, keep the two-sided 95% CI wording, and set `registered_at`.
+  5. Run `pi secret set kite_api_key` and `pi secret set kite_access_token`, then `pi backfill`, then `pi seal-lockbox`.
+- **Open:**
+  - LightGBM can come back if you `brew install libomp`. Today it's sklearn HistGradientBoosting.
+  - The ETF used for alert scoring is hard-coded as `NIFTYBEES`.
+  - Bonus shares are credited on the ex-date, which is an approximation.
+  - A dividend adjustment above 1% in `prev_close` is treated as an unexplained gap, which is conservative.
+
 ## 8. Phase 3: research (about 95 h). Needs the Kite backfill, which is approved. It can overlap with Phase 2.
 
 **WP 3.5 status, 2026-11-23: harness built, and inactive by design** (`pi.research.harness`, `loader`, `splits`, `lockbox`).
