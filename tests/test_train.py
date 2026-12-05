@@ -45,17 +45,19 @@ def folds_for(panel: pl.DataFrame) -> list[tuple[list[date], list[date]]]:
 
 @pytest.mark.parametrize("kind", ["linear", "gbt"])
 def test_planted_signal_and_noise(kind):
-    got = evaluate(make_panel(1.0), folds_for(make_panel(1.0)), FEATURES, kind, 0.01, n_boot=100)
+    got = evaluate(
+        make_panel(1.0), folds_for(make_panel(1.0)), FEATURES, kind, 0.01, n_boot=100, horizon=10
+    )
     assert got["auc"] > 0.6
     assert got["decile_spread"] > 0
     noise = make_panel(0.0, seed=3)
-    got = evaluate(noise, folds_for(noise), FEATURES, kind, 0.01, n_boot=100)
+    got = evaluate(noise, folds_for(noise), FEATURES, kind, 0.01, n_boot=100, horizon=10)
     assert abs(got["auc"] - 0.5) < 0.06
 
 
 def test_evaluate_keys_and_shapes():
     panel = make_panel(1.0)
-    got = evaluate(panel, folds_for(panel), FEATURES, "linear", 0.02, n_boot=50)
+    got = evaluate(panel, folds_for(panel), FEATURES, "linear", 0.02, n_boot=50, horizon=10)
     assert set(got) == {
         "auc",
         "auc_ci_lower",
@@ -66,14 +68,17 @@ def test_evaluate_keys_and_shapes():
         "n_test",
         "n_months",
         "decile_edge_table",
+        "ci_level",
+        "block_months",
     }
     assert got["n_test"] == 18 * N_STOCKS
     assert got["n_months"] == 6
+    assert got["ci_level"] == 0.95 and got["block_months"] == 4
     assert got["decile_spread_after_costs"] == pytest.approx(got["decile_spread"] - 0.02)
     assert got["auc_ci_lower"] <= got["auc"]
     assert isinstance(got["decile_edge_table"], list) and len(got["decile_edge_table"]) == 10
     # deterministic
-    assert got == evaluate(panel, folds_for(panel), FEATURES, "linear", 0.02, n_boot=50)
+    assert got == evaluate(panel, folds_for(panel), FEATURES, "linear", 0.02, n_boot=50, horizon=10)
 
 
 @pytest.mark.parametrize("kind", ["linear", "gbt"])
@@ -96,7 +101,7 @@ def test_fit_uses_only_train_rows(kind):
     )
     train2 = scrambled.filter(pl.col("asof_date").is_in(train_dates))
 
-    m1, m2 = fit(train, FEATURES, kind), fit(train2, FEATURES, kind)
+    m1, m2 = fit(train, FEATURES, kind, 10), fit(train2, FEATURES, kind, 10)
     assert m1.platt_fitted
     assert (m1.platt_a, m1.platt_b) == (m2.platt_a, m2.platt_b)
     np.testing.assert_array_equal(predict_proba(m1, probe), predict_proba(m2, probe))
@@ -115,8 +120,8 @@ def test_platt_uses_chronological_tail_only():
         .otherwise(pl.col("label"))
         .alias("label")
     )
-    a = fit(train, FEATURES, "linear")
-    b = fit(flipped, FEATURES, "linear")
+    a = fit(train, FEATURES, "linear", 10)
+    b = fit(flipped, FEATURES, "linear", 10)
     assert a.platt_a > 0 > b.platt_a  # calibrator learned from the tail's labels
 
 
@@ -134,3 +139,13 @@ def test_single_class_and_unknown_kind_raise():
         fit(panel.with_columns(label=pl.lit(1)), FEATURES, "linear")
     with pytest.raises(ValueError, match="unknown model kind"):
         fit(panel, FEATURES, "svm")  # type: ignore[arg-type]
+
+
+def test_platt_purge_drops_dates_near_cut():
+    panel = make_panel(1.0)
+    dates = sorted(panel["asof_date"].unique().to_list())[:30]
+    train = panel.filter(pl.col("asof_date").is_in(dates))
+    assert fit(train, FEATURES, "linear", 10).platt_fitted
+    # a horizon longer than the whole early slice purges it away: identity calibration
+    huge = fit(train, FEATURES, "linear", 1000)
+    assert not huge.platt_fitted and (huge.platt_a, huge.platt_b) == (1.0, 0.0)

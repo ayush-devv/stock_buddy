@@ -10,6 +10,7 @@ import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
+from typing import Protocol
 
 import numpy as np
 import polars as pl
@@ -44,18 +45,29 @@ def block_bootstrap_ci(
     n: int = 1000,
     level: float = 0.95,
     seed: int = 0,
+    block_months: int = 4,
 ) -> tuple[float, float]:
-    """Two-sided percentile CI of `stat`, resampling whole months with replacement.
+    """Two-sided percentile CI of `stat` from a circular block bootstrap over months.
 
-    `values_by_month` maps month -> array of rows (axis 0 = observations). Each replicate
-    concatenates the drawn months and applies `stat`; NaN replicates are ignored."""
+    `values_by_month` maps month -> array of rows (axis 0 = observations). Months are put in
+    order; each replicate draws block start months uniformly, takes `block_months`
+    consecutive months from each (wrapping around), and concatenates blocks until the
+    original month count is reached. Labels span about 60 trading days, so neighbouring
+    months overlap; resampling whole blocks keeps that dependence (`block_months` = 1 is
+    the plain month bootstrap and gives too-narrow intervals). NaN replicates are ignored."""
     blocks = [np.asarray(v) for _, v in sorted(values_by_month.items(), key=lambda kv: kv[0])]
-    if not blocks:
+    m = len(blocks)
+    if not m:
         raise ValueError("no months to resample")
+    if block_months < 1:
+        raise ValueError("block_months must be >= 1")
+    b = min(block_months, m)
+    n_blocks = -(-m // b)
     rng = np.random.default_rng(seed)
     reps = np.empty(n)
     for i in range(n):
-        idx = rng.integers(0, len(blocks), len(blocks))
+        starts = rng.integers(0, m, n_blocks)
+        idx = [(s0 + k) % m for s0 in starts for k in range(b)][:m]
         reps[i] = stat(np.concatenate([blocks[j] for j in idx]))
     alpha = (1 - level) / 2
     lo, hi = np.nanquantile(reps, [alpha, 1 - alpha])
@@ -64,11 +76,11 @@ def block_bootstrap_ci(
 
 def _with_deciles(df: pl.DataFrame) -> pl.DataFrame:
     """Add `decile` (0 = lowest p .. 9) and `excess` per asof date; dates with < 10 stocks drop."""
-    rank = pl.col("p").rank("ordinal").over("asof_date") - 1
+    r = pl.col("p").rank("average").over("asof_date")
     return (
         df.drop_nulls(["p", "fwd_ret", "universe_median"])
         .with_columns(
-            decile=(rank * 10 // pl.len().over("asof_date")).cast(pl.Int64),
+            decile=((r - 0.5) * 10 / pl.len().over("asof_date")).floor().cast(pl.Int64),
             excess=pl.col("fwd_ret") - pl.col("universe_median"),
             n_d=pl.len().over("asof_date"),
         )
@@ -85,7 +97,8 @@ def decile_spread(df_with_p: pl.DataFrame) -> float:
         top=pl.col("excess").filter(pl.col("decile") == 9).mean(),
         bot=pl.col("excess").filter(pl.col("decile") == 0).mean(),
     )
-    return float((per["top"] - per["bot"]).mean())
+    diff = (per["top"] - per["bot"]).drop_nulls()  # a date with tied p has no top/bottom
+    return float(diff.mean()) if len(diff) else float("nan")
 
 
 def decile_edge_table(df_with_p: pl.DataFrame) -> list[dict[str, float]]:
@@ -168,6 +181,25 @@ def pbo(perf: np.ndarray, n_splits: int = 16) -> float:
     return below / count
 
 
+class _PositionFold(Protocol):
+    # structural match for pi.research.splits.Fold (pi.model may not import pi.research)
+    train: Sequence[int]
+    test: Sequence[int]
+
+
+def folds_to_dates(
+    folds: Sequence[_PositionFold], samples: Sequence[date]
+) -> list[tuple[list[date], list[date]]]:
+    """Map harness `Fold`s (positions into `samples`) to (train_dates, test_dates) pairs."""
+    n = len(samples)
+    out = []
+    for f in folds:
+        if any(not 0 <= i < n for i in (*f.train, *f.test)):
+            raise ValueError("fold position outside samples")
+        out.append(([samples[i] for i in f.train], [samples[i] for i in f.test]))
+    return out
+
+
 def evaluate(
     panel: pl.DataFrame,
     folds: Sequence[tuple[Sequence[date], Sequence[date]]],
@@ -177,12 +209,15 @@ def evaluate(
     n_boot: int = 1000,
     level: float = 0.95,
     seed: int = 0,
+    block_months: int = 4,
+    horizon: int = 60,
 ) -> dict:
     """Walk-forward evaluation on concatenated out-of-fold test predictions.
 
     Each fold fits on its train dates only; the Brier reference is that fold's train base
-    rate. CIs are month-block bootstrap over test months (lower end of the two-sided
-    `level` interval)."""
+    rate. CIs are a circular block bootstrap (`block_months` consecutive months) over test
+    months, reporting the lower end of the two-sided `level` interval. `horizon` is passed
+    to `fit` for the Platt purge."""
     if not folds:
         raise ValueError("no folds")
     parts = []
@@ -191,7 +226,7 @@ def evaluate(
         te = panel.filter(pl.col("asof_date").is_in(list(test_dates)))
         if te.is_empty():
             continue
-        model = fit(tr, features, kind)
+        model = fit(tr, features, kind, horizon)
         parts.append(
             te.select("asof_date", "label", "fwd_ret", "universe_median").with_columns(
                 p=pl.Series(predict_proba(model, te)),
@@ -208,9 +243,16 @@ def evaluate(
     mat = np.column_stack([y, p, base])
     ym = np.array([d.year * 100 + d.month for d in oof["asof_date"].to_list()])
     by_month = {int(m): mat[ym == m] for m in np.unique(ym)}
-    lo_auc, _ = block_bootstrap_ci(by_month, lambda m: auc(m[:, 0], m[:, 1]), n_boot, level, seed)
+    lo_auc, _ = block_bootstrap_ci(
+        by_month, lambda m: auc(m[:, 0], m[:, 1]), n_boot, level, seed, block_months
+    )
     lo_bs, _ = block_bootstrap_ci(
-        by_month, lambda m: brier_skill(m[:, 0], m[:, 1], m[:, 2]), n_boot, level, seed
+        by_month,
+        lambda m: brier_skill(m[:, 0], m[:, 1], m[:, 2]),
+        n_boot,
+        level,
+        seed,
+        block_months,
     )
     spread = decile_spread(oof)
     return {
@@ -223,4 +265,6 @@ def evaluate(
         "n_test": int(oof.height),
         "n_months": len(by_month),
         "decile_edge_table": decile_edge_table(oof),
+        "ci_level": level,
+        "block_months": block_months,
     }

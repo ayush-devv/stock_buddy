@@ -22,6 +22,7 @@ matters most for a drifting target. Test rows never enter any of these steps.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Literal
 
 import numpy as np
@@ -99,17 +100,24 @@ def _score(
     return np.log(p / (1 - p))
 
 
-def fit(train_df: pl.DataFrame, features: list[str], kind: Kind) -> FittedModel:
+def fit(train_df: pl.DataFrame, features: list[str], kind: Kind, horizon: int = 60) -> FittedModel:
     """Fit `kind` on `train_df` (needs asof_date, label and the feature columns).
 
     If either chronological slice holds a single class, Platt scaling is skipped and the
-    identity calibration is used (`platt_fitted` False)."""
+    identity calibration is used (`platt_fitted` False).
+
+    Purge: labels look `horizon` trading days ahead, so base-fit dates just before the
+    calibration cut have labels that run into the calibration window. Early-slice dates
+    within `horizon` trading days of the cut are dropped from the 80% fit. Only dates are
+    available here, so trading days are approximated as ceil(horizon * 7 / 5) calendar days.
+    The final refit on all train dates is not purged (it makes no calibration claim)."""
     dates = sorted(train_df["asof_date"].unique().to_list())
     n_cal = round(len(dates) * _CAL_FRACTION)
     a, b, platt = 1.0, 0.0, False
     if len(dates) >= 2 and n_cal >= 1:
         cut = dates[len(dates) - n_cal]
-        early = train_df.filter(pl.col("asof_date") < cut)
+        gap = timedelta(days=-(-horizon * 7 // 5))
+        early = train_df.filter(pl.col("asof_date") < cut - gap)
         late = train_df.filter(pl.col("asof_date") >= cut)
         if _two_classes(early) and _two_classes(late):
             base0, med0, sc0 = _fit_base(early, features, kind)
