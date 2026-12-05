@@ -174,7 +174,9 @@ try:
 
     with prec_tab:
         precision = report("alert_precision")
-        if precision is not None:
+        if precision is not None and not precision["payload"]:
+            st.info("No data yet: no alert has resolved.")
+        elif precision is not None:
             st.dataframe(precision["payload"], hide_index=True, width="stretch")
         st.caption("Precision has no base rate yet: read it as a count, not a hit rate.")
 finally:

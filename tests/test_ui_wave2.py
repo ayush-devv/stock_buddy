@@ -18,7 +18,7 @@ from tests.test_ui import APP
 project = test_ui.project  # reuse the fixture
 ASOF = date(2026, 11, 20)
 REPORTS_DDL = (
-    "CREATE TABLE reports (asof_date DATE, kind VARCHAR, payload_json VARCHAR, "
+    "CREATE TABLE IF NOT EXISTS reports (asof_date DATE, kind VARCHAR, payload_json VARCHAR, "
     "created_at TIMESTAMPTZ, PRIMARY KEY (asof_date, kind))"
 )
 PAYLOADS = {
@@ -82,7 +82,8 @@ def _add_reports(snapshot: Path, payloads: dict) -> None:
     con.execute(REPORTS_DDL)
     for kind, payload in payloads.items():
         con.execute(
-            "INSERT INTO reports VALUES (?, ?, ?, now())", [ASOF, kind, json.dumps(payload)]
+            "INSERT OR REPLACE INTO reports VALUES (?, ?, ?, now())",
+            [ASOF, kind, json.dumps(payload)],
         )
     con.execute("CHECKPOINT")
     con.close()
