@@ -8,6 +8,7 @@ Agents never run this (hook); only the human user does.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping
@@ -34,6 +35,9 @@ class Verdict:
     reasons: tuple[str, ...]
 
 
+PROVISIONAL = Verdict(False, "FAILED", ("evaluation started, no result",))
+
+
 def _value(
     metrics: Mapping[str, float] | None, name: str, label: str, reasons: list[str]
 ) -> float | None:
@@ -48,6 +52,26 @@ def _value(
         reasons.append(f"{label} metric '{name}' is not finite ({v})")
         return None
     return v
+
+
+def _check_reporting(spec: GateSpec, wf: Mapping[str, float], reasons: list[str]) -> None:
+    """The CI settings must match the spec; DSR and PBO must be reported (not pass/fail)."""
+    c = spec.criteria
+    for name, want in (("ci_level", c.ci_level), ("block_months", c.block_months)):
+        v = _value(wf, name, "walk-forward", reasons)
+        if v is not None and not math.isclose(v, want, abs_tol=1e-9):
+            reasons.append(f"walk-forward {name} {v:g} does not match the spec ({want:g})")
+    for name, required in (
+        ("deflated_sharpe", c.report_deflated_sharpe),
+        ("pbo", c.report_pbo),
+    ):
+        if required:
+            try:
+                ok = math.isfinite(float(wf[name]))
+            except (KeyError, TypeError, ValueError):
+                ok = False
+            if not ok:
+                reasons.append(f"{name} not reported (the spec requires it)")
 
 
 def check_criteria(
@@ -79,6 +103,7 @@ def check_criteria(
         need_gt(lockbox, "brier_skill", lb.lockbox_brier_skill_gt, "lockbox")
         need_gt(lockbox, "decile_spread", lb.lockbox_decile_spread_gt, "lockbox")
 
+    _check_reporting(spec, wf, reasons)
     passed = not reasons
     return Verdict(passed, "PAPER" if passed else "FAILED", tuple(reasons))
 
@@ -98,6 +123,14 @@ def _clean(metrics: Mapping[str, float] | None) -> dict[str, float | None] | Non
     return out
 
 
+def _num(metrics: Mapping[str, float] | None, name: str) -> float | None:
+    try:
+        v = float(metrics[name])  # type: ignore[index]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _record(
     con: duckdb.DuckDBPyConnection,
     spec_hash: str,
@@ -106,60 +139,111 @@ def _record(
     verdict: Verdict,
     wf: Mapping[str, float],
     lockbox_metrics: Mapping[str, float] | None,
+    trial_id: str,
 ) -> None:
     n = con.execute("SELECT coalesce(max(seq), 0) + 1 FROM gate_verdicts").fetchone()[0]
     con.execute(
-        "INSERT INTO gate_verdicts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO gate_verdicts (seq, created_at, gate_spec_hash, seal_start, passed, state, "
+        "reasons_json, wf_metrics_json, lockbox_metrics_json, trial_id, deflated_sharpe, pbo, "
+        "trial_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             n, now, spec_hash, seal_start, verdict.passed, verdict.state,
             json.dumps(list(verdict.reasons)),
             json.dumps(_clean(wf), sort_keys=True),
             json.dumps(_clean(lockbox_metrics), sort_keys=True),
+            trial_id, _num(wf, "deflated_sharpe"), _num(wf, "pbo"), harness.trial_count(con),
         ],
     )  # fmt: skip
 
 
+def _load_wf(con: duckdb.DuckDBPyConnection, trial_id: str, spec_hash: str) -> dict[str, float]:
+    """Walk-forward metrics from the trial's `finished` row; refuses anything else."""
+    rows = con.execute(
+        "SELECT kind, gate_spec_hash, detail_json FROM trials WHERE trial_id = ? ORDER BY seq",
+        [trial_id],
+    ).fetchall()
+    if not rows:
+        raise harness.ResearchNotReady(f"unknown trial {trial_id!r}")
+    finished = [r for r in rows if r[0] == "finished"]
+    if not finished:
+        raise harness.ResearchNotReady(f"trial {trial_id!r} did not finish")
+    if finished[-1][1] != spec_hash:
+        raise harness.ResearchNotReady(f"trial {trial_id!r} ran under a different gate spec")
+    return dict(json.loads(finished[-1][2])["metrics"])
+
+
+def lockbox_hash(lockbox_path: Path) -> str:
+    """Recompute the sealed copy's hash the way the backfill computed it."""
+    from pi.research import backfill  # lazy: backfill pulls in polars
+
+    pairs = [
+        (p.name, hashlib.sha256(p.read_bytes()).hexdigest())
+        for p in sorted((lockbox_path / backfill.SOURCE).glob("*.parquet"))
+    ]
+    return backfill.content_hash_of(pairs)
+
+
 def run_gate_once(
     root: Path,
-    wf: Mapping[str, float],
+    trial_id: str,
     compute_lockbox_metrics: Callable[[Path], Mapping[str, float]],
     now: datetime,
 ) -> Verdict:
-    """The one look at the lockbox. A second call raises `ResearchNotReady`."""
+    """The one look at the lockbox. A second call raises `ResearchNotReady`.
+
+    Walk-forward metrics come from the `finished` row of `trial_id` in the trial log.
+    """
     now = require_aware(now)
     loaded = load_one("gate_spec", root / "config")
     spec: GateSpec = loaded.model
     con = harness.open_research_db(root)
     try:
         seal = harness.preflight(con, spec, loaded.version)  # raises before burning anything
-        # Burn first: the one look counts even if anything below crashes.
-        con.execute("UPDATE lockbox_seal SET burned_at = ? WHERE burned_at IS NULL", [now])
+        wf = _load_wf(con, trial_id, loaded.version)  # likewise
         g = harness.git_state(root)
-        harness.append_trial(
-            con,
-            {
-                "trial_id": uuid4().hex,
-                "kind": "gate",
-                "created_at": now,
-                "config_hash": harness.canonical_hash({"gate": "run_gate_once"}),
-                "gate_spec_hash": loaded.version,
-                "feature_set_ver": "gate",
-                "data_start": seal.start,
-                "data_end": seal.start,
-                "git_sha": g.sha,
-                "git_dirty": g.dirty,
-                "diff_hash": g.diff_hash,
-                "detail_json": json.dumps({"wf": _clean(wf)}, sort_keys=True),
-            },
-        )
+        # One transaction: burn, log the look, and a provisional FAILED verdict, so a hard
+        # crash later still leaves the look counted and a verdict on file.
+        con.begin()
         try:
-            lockbox_metrics = compute_lockbox_metrics(lockbox_dir(root / "data"))
-        except Exception as exc:
-            verdict = Verdict(False, "FAILED", (f"lockbox evaluation crashed: {exc!r}",))
-            _record(con, loaded.version, seal.start, now, verdict, wf, None)
+            con.execute("UPDATE lockbox_seal SET burned_at = ? WHERE burned_at IS NULL", [now])
+            harness.append_trial(
+                con,
+                {
+                    "trial_id": uuid4().hex,
+                    "kind": "gate",
+                    "created_at": now,
+                    "config_hash": harness.canonical_hash({"gate": "run_gate_once"}),
+                    "gate_spec_hash": loaded.version,
+                    "feature_set_ver": "gate",
+                    "data_start": seal.start,
+                    "data_end": seal.start,
+                    "git_sha": g.sha,
+                    "git_dirty": g.dirty,
+                    "diff_hash": g.diff_hash,
+                    "detail_json": json.dumps({"wf_trial_id": trial_id}),
+                },
+            )
+            _record(con, loaded.version, seal.start, now, PROVISIONAL, wf, None, trial_id)
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+
+        def fail(reason: str) -> Verdict:
+            v = Verdict(False, "FAILED", (reason,))
+            _record(con, loaded.version, seal.start, now, v, wf, None, trial_id)
+            return v
+
+        path = lockbox_dir(root / "data")
+        try:
+            if lockbox_hash(path) != seal.content_hash:
+                return fail("lockbox contents changed since sealing")
+            lockbox_metrics = compute_lockbox_metrics(path)
+        except BaseException as exc:  # KeyboardInterrupt included: the look is spent
+            fail(f"lockbox evaluation crashed: {exc!r}")
             raise
         verdict = check_criteria(spec, wf, lockbox_metrics)
-        _record(con, loaded.version, seal.start, now, verdict, wf, lockbox_metrics)
+        _record(con, loaded.version, seal.start, now, verdict, wf, lockbox_metrics, trial_id)
         return verdict
     finally:
         con.close()
