@@ -27,6 +27,7 @@ import duckdb
 
 from pi import portfolio_run
 from pi.alerts import run_alerts
+from pi.alerts.telegram import AlertMessage
 from pi.config import load_all
 from pi.evaluate import alert_scoring
 from pi.ingest.inbox import process_inbox
@@ -259,10 +260,11 @@ def run(
 def _portfolio(con, root: Path, store, cfg, now, notifier, run_id: str) -> None:
     """The portfolio step (WP W2a). It must never change the core run's status or exit code."""
     try:
-        portfolio_run.run_portfolio(con, root, store, cfg, now, notifier)
+        portfolio_run.run_portfolio(con, root, store, cfg, now, notifier, run_id)
     except Exception as exc:
         with contextlib.suppress(Exception):  # logging is best effort here
             _log(con, run_id, None, "portfolio:crashed", now, {"error": repr(exc)})
+            run_alerts.fire(con, AlertMessage("red", "PORTFOLIO_FAILED"), notifier, now)
 
 
 def _pending(

@@ -65,7 +65,10 @@ def build(
     bbb: list[float] | None = None,
     tri: list[float] | None = None,
     etf: list[float] | None = None,
+    splits: dict[str, int] | None = None,
 ) -> None:
+    """Bhavcopy for DAYS. prev_close is yesterday's close, as the exchange publishes it,
+    divided by 2 on the day index given in `splits` (the caller supplies the halved prices)."""
     aaa = aaa or [wiggle(100, 120, i) for i in range(N_DAYS)]
     bbb = bbb or [wiggle(190, 200, i) for i in range(N_DAYS)]
     store = RawStore(project / "data" / "raw")
@@ -73,7 +76,17 @@ def build(
         rows = [(AAA, "AAA", "EQ", aaa[i]), (BBB, "BBB", "EQ", bbb[i])]
         if etf:
             rows.append((ETF, "NIFTYBEES", "EQ", etf[i]))
-        frame = pl.concat([bhav_rows(d, [(r[0], r[1], r[2])], close=r[3]) for r in rows])
+        frames = []
+        for isin, sym, series, close in rows:
+            prev = (aaa, bbb, etf)[[AAA, BBB, ETF].index(isin)][max(i - 1, 0)]
+            if (splits or {}).get(sym) == i:
+                prev /= 2
+            frames.append(
+                bhav_rows(d, [(isin, sym, series)], close=close).with_columns(
+                    pl.lit(prev).alias("prev_close")
+                )
+            )
+        frame = pl.concat(frames)
         store.write(
             "bhavcopy", d, frame, source_file_sha=sha_of(frame), ingested_at=NOW - timedelta(days=1)
         )
@@ -265,7 +278,7 @@ def test_no_holdings_csv_skips_reconcile_only(project: Path) -> None:
     ledger(project)
     pipeline.run(project, now=NOW)
     got = steps(project)
-    assert got["reconcile"] == "skipped:no holdings*.csv in data/ledger"
+    assert got["reconcile"] == "skipped:no holdings*.csv with rows in data/ledger"
     assert got["analytics"].startswith("ok")
 
 
@@ -308,7 +321,8 @@ def test_drawdown_fires_through_the_engine(project: Path) -> None:
     # no surveillance list or corporate actions in the store, so those rules did not run
     assert {r[0] for r in rows} == {"DRAWDOWN"}
     states = {r[0] for r in query(project, "SELECT rule_id FROM rule_state")}
-    assert states == {"RISK_SHIFT", "LTCG_SOON", "LTCG_HEADROOM"}  # reds have no shadow clock
+    # reds have no shadow clock; RISK_SHIFT saw no 1-year history, so it was not evaluated
+    assert states == {"LTCG_SOON", "LTCG_HEADROOM"}
 
 
 def test_surveillance_and_ca_ahead_use_the_stored_lists(project: Path) -> None:
@@ -418,3 +432,245 @@ def test_alert_scoring_resolves_against_the_etf(project: Path) -> None:
     )
     out = query(project, "SELECT entry_date, resolved_on, etf_ret FROM alert_outcomes")
     assert out == [(DAYS[11], DAYS[31], pytest.approx(etf[31] / etf[11] - 1))]
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def corp_action(kind: str, symbol: str, ex: date, new=None, old=None, amount=None) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "list_date": [LAST],
+            "symbol": [symbol],
+            "series": ["EQ"],
+            "purpose": [f"{kind} test"],
+            "action_type": [kind],
+            "ex_date": [ex],
+            "record_date": [ex],
+            "ratio_new": [new],
+            "ratio_old": [old],
+            "amount": [amount],
+        },
+        schema_overrides={"ratio_new": pl.Int64, "ratio_old": pl.Int64, "amount": pl.Float64},
+    )
+
+
+def store_corp(project: Path, frame: pl.DataFrame) -> None:
+    RawStore(project / "data" / "raw").write(
+        "corp_actions", LAST, frame, source_file_sha="ca", ingested_at=NOW
+    )
+
+
+def drawdown_series() -> tuple[list[float], list[float]]:
+    aaa = [100.0] * 6 + [100 + 40 * min(i - 5, 15) / 15 for i in range(6, 21)]
+    aaa += [140 - 40 * (i - 20) / (N_DAYS - 21) for i in range(21, N_DAYS)]
+    aaa += [100.0] * (N_DAYS - len(aaa))
+    aaa[-1] = 100.0
+    return aaa, [1000 + 100 * i / (N_DAYS - 1) for i in range(N_DAYS)]
+
+
+def test_missing_symbol_gives_subject_none_and_alerts_keep_flowing(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aaa, tri = drawdown_series()
+    build(project, aaa=aaa, tri=tri)
+    ledger(project, trades=TRADES.replace(",SELL,4,", ",SELL,1,"))
+    monkeypatch.setattr(portfolio_run.securities, "symbol_on", lambda *a, **k: None)
+    rec = Recorder()
+    result = pipeline.run(project, now=NOW, notifier=rec)
+    assert result.status == "ok"
+    assert steps(project)["alerts"] == "ok"
+    assert query(project, "SELECT subject FROM alerts WHERE rule_id = 'DRAWDOWN'") == [(None,)]
+    assert rec.sent == ["🔴 DRAWDOWN"]
+    pipeline.run(project, now=NOW + timedelta(hours=1), notifier=rec)  # the retry path
+    assert steps(project)["alerts"] == "ok"
+
+
+def test_generic_step_error_fires_portfolio_failed_once(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build(project)
+    ledger(project)
+
+    def boom(ctx):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(portfolio_run, "_step_analytics", boom)
+    rec = Recorder()
+    pipeline.run(project, now=NOW, notifier=rec)
+    assert rec.sent == ["🔴 PORTFOLIO_FAILED ANALYTICS"]
+    pipeline.run(project, now=NOW + timedelta(days=1), notifier=rec)  # unchanged problem
+    assert rec.sent == ["🔴 PORTFOLIO_FAILED ANALYTICS"]
+
+
+def test_ledger_error_does_not_also_fire_portfolio_failed(project: Path) -> None:
+    build(project)
+    ledger(project, trades="trade_date,symbol\n2026-10-05,AAA\n")
+    rec = Recorder()
+    pipeline.run(project, now=NOW, notifier=rec)
+    assert rec.sent == ["🔴 LEDGER_INVALID"]
+
+
+def test_whole_step_crash_fires_portfolio_failed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build(project)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("everything exploded")
+
+    monkeypatch.setattr(portfolio_run, "run_portfolio", boom)
+    rec = Recorder()
+    assert pipeline.run(project, now=NOW, notifier=rec).exit_code == 0
+    assert rec.sent == ["🔴 PORTFOLIO_FAILED"]
+
+
+def split_project(project: Path, trades: str, holdings: str | None = None) -> None:
+    ex = 20
+    aaa = [100.0 + (i % 3) * 0.5 if i < ex else 50.0 + (i % 3) * 0.25 for i in range(N_DAYS)]
+    aaa[-1] = 50.0
+    build(project, aaa=aaa, splits={"AAA": ex})
+    store_corp(project, corp_action("split", "AAA", DAYS[ex], 2, 1))
+    ledger(project, trades=trades, holdings=holdings)
+
+
+SPLIT_BUY = (
+    "trade_date,symbol,isin,side,qty,price,charges_ex_stt,stt,dp_charge,demat,credit_date\n"
+    f"{DAYS[5]},AAA,{AAA},BUY,10,100,0,0,0,groww,\n"
+)
+
+
+def test_split_reaches_the_book(project: Path) -> None:
+    split_project(project, SPLIT_BUY, holdings_csv(aaa_qty=20))
+    rec = Recorder()
+    pipeline.run(project, now=NOW, notifier=rec)
+    a = sid_of(project, AAA)
+    row = {r["security_id"]: r for r in report(project, "holdings")}[a]
+    assert row["qty"] == 20 and row["value"] == pytest.approx(1000.0)  # 20 x 50
+    assert row["cost"] == pytest.approx(1000.0)  # the split leaves cost unchanged
+    assert report(project, "reconcile")["mismatches"] == []
+    assert rec.sent == []  # the adjusted history is smooth: no phantom drawdown or mismatch
+
+
+def test_selling_after_a_split_does_not_raise(project: Path) -> None:
+    sell = f"{DAYS[30]},AAA,{AAA},SELL,15,50,0,0,0,groww,\n"
+    split_project(project, SPLIT_BUY + sell, holdings_csv(aaa_qty=5))
+    pipeline.run(project, now=NOW)
+    assert steps(project)["ledger"] == "ok"
+    assert report(project, "reconcile")["mismatches"] == []
+
+
+def test_prices_are_adjusted_as_of_the_newest_price_not_today(project: Path) -> None:
+    build(project)
+    ledger(project)
+    ex = LAST + timedelta(days=3)  # a split goes ex after the last bhavcopy, before 'today'
+    store_corp(project, corp_action("split", "AAA", ex, 2, 1))
+    monday = datetime(2026, 11, 23, 19, tzinfo=IST)  # Monday's file is missing: paused run
+    pipeline.run(project, now=monday + timedelta(days=3))
+    a = sid_of(project, AAA)
+    row = {r["security_id"]: r for r in report(project, "holdings")}[a]
+    assert row["value"] == pytest.approx(6 * 120.0)
+
+
+def test_unexplained_gap_excludes_drawdown_and_is_noted(project: Path) -> None:
+    aaa, tri = drawdown_series()
+    aaa[20:] = [x / 2 for x in aaa[20:]]  # a split nobody told us about, on day 20
+    build(project, aaa=aaa, tri=tri, splits={"AAA": 20})
+    ledger(project)
+    pipeline.run(project, now=NOW)
+    assert query(project, "SELECT count(*) FROM alerts WHERE rule_id = 'DRAWDOWN'")[0][0] == 0
+    assert "unadjusted corporate action" in steps(project)["analytics"]
+
+
+def mine(rec: Recorder) -> list[str]:
+    return [m for m in rec.sent if "DATA_MISSING" not in m]  # later days have no bhavcopy
+
+
+def test_mismatch_and_ledger_alerts_are_edge_triggered(project: Path) -> None:
+    build(project)
+    ledger(project, holdings=holdings_csv(aaa_qty=7))
+    rec = Recorder()
+    t = NOW
+    for _ in range(
+        3
+    ):  # the same unchanged problem on every run evening (the 20h send cooldown has passed)
+        pipeline.run(project, now=t, notifier=rec)
+        t += timedelta(days=1)
+    assert mine(rec) == ["🔴 HOLDINGS_MISMATCH"]
+    ledger(project, holdings=holdings_csv())  # fixed: re-arms
+    pipeline.run(project, now=t, notifier=rec)
+    ledger(project, holdings=holdings_csv(aaa_qty=8))  # a different problem
+    pipeline.run(project, now=t + timedelta(days=1), notifier=rec)
+    assert mine(rec) == ["🔴 HOLDINGS_MISMATCH"] * 2
+    bad = "trade_date,symbol\n2026-10-05,AAA\n"
+    rec2 = Recorder()
+    ledger(project, trades=bad)
+    for k in range(2, 4):
+        pipeline.run(project, now=t + timedelta(days=k), notifier=rec2)
+    assert mine(rec2) == ["🔴 LEDGER_INVALID"]
+    ledger(project)  # fixed, then broken again
+    pipeline.run(project, now=t + timedelta(days=4), notifier=rec2)
+    ledger(project, trades=bad)
+    pipeline.run(project, now=t + timedelta(days=5), notifier=rec2)
+    assert mine(rec2) == ["🔴 LEDGER_INVALID"] * 2
+
+
+def test_tax_carries_losses_forward_across_years() -> None:
+    from decimal import Decimal
+
+    from pi.ledger.book import Buy, Sell
+    from pi.ledger.book import build as build_book
+
+    tax = load_all(ROOT / "config").tax
+
+    def buy(d, c):
+        return Buy(1, "g", d, 100, Decimal(1000), Decimal(0), c)
+
+    def sell(d, p):
+        return Sell(1, "g", d, 100, Decimal(p), Decimal(0))
+
+    book = build_book(
+        [
+            buy(date(2024, 5, 1), date(2024, 5, 2)),
+            buy(date(2024, 5, 2), date(2024, 5, 3)),
+            sell(date(2024, 8, 1), 500),  # FY2024: short-term loss of 50,000
+            sell(date(2025, 6, 10), 2250),  # FY2025: long-term gain of 125,000
+        ],
+        tax,
+    )
+    out = portfolio_run.tax_payload(book, tax, date(2025, 7, 1))
+    assert out["fy"] == 2025 and out["realized_lt"] == pytest.approx(125000)
+    assert out["brought_forward"]["short_loss"] == pytest.approx(50000)
+    assert out["ltcg_used"] == pytest.approx(75000)  # 125k gain less the 50k carried loss
+    assert out["carry_forward"] == {"short_loss": 0.0, "long_loss": 0.0}
+    assert "carry_forward_note" not in out
+
+
+def test_newest_holdings_file_is_chosen_by_as_of_not_name(project: Path) -> None:
+    build(project)
+    ledger(project)
+    d = project / "data" / "ledger"
+    (d / "holdings_a.csv").write_text(holdings_csv())
+    stale = holdings_csv().replace(str(LAST), str(DAYS[20])).replace(",6,", ",10,")
+    (d / "holdings_z.csv").write_text(stale)  # later name, older statement
+    pipeline.run(project, now=NOW)
+    rec = report(project, "reconcile")
+    assert rec["file"] == "holdings_a.csv" and rec["mismatches"] == []
+
+
+def test_rerun_does_not_leave_stale_analytics_rows(project: Path) -> None:
+    build(project)
+    ledger(project, holdings=holdings_csv())
+    pipeline.run(project, now=NOW)
+    shutil.rmtree(project / "data" / "ledger")
+    pipeline.run(project, now=NOW + timedelta(hours=1))
+    kinds = {r[0] for r in query(project, "SELECT kind FROM reports")}
+    assert kinds == {"reconcile", "alert_precision"}  # holdings, risk, tax, ... are gone
+
+
+def test_portfolio_log_rows_share_the_run_id(project: Path) -> None:
+    build(project)
+    ledger(project)
+    pipeline.run(project, now=NOW)
+    ids = {r[0] for r in query(project, "SELECT run_id FROM run_log")}
+    assert len(ids) == 1
