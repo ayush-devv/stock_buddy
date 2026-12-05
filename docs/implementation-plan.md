@@ -391,7 +391,7 @@ These are built in parallel by three coding agents, each in its own git worktree
 
 **Review:** one Opus reviewer per track. Must-fix items go back to the authoring agent.
 
-**Status 2026-12-06: Tracks B and C are ✅ code-complete on synthetic data** (695 tests, 3 import contracts kept).
+**Status 2026-12-06: Tracks B and C are ✅ code-complete on synthetic data** (698 tests, 3 import contracts kept).
 - **Wave 1** (B2–B5, C1–C4) was reviewed twice. All the must-fixes are in, among them: corporate-action duplicates compounding, one bad row quarantining a whole file, look-ahead from range filenames, ASM LT and ST sharing a source, sealing after a failed backfill, re-sealing burned data, the bootstrap on overlapping labels, and decile ties.
 - **Wave 2** (W2a portfolio run, W2b CLI and dashboard) was reviewed once and its 15 findings were fixed:
   - an invalid ticker no longer stalls the alert queue;
@@ -417,7 +417,12 @@ These are built in parallel by three coding agents, each in its own git worktree
   - LightGBM can come back if you `brew install libomp`. Today it's sklearn HistGradientBoosting.
   - The ETF used for alert scoring is hard-coded as `NIFTYBEES`.
   - Bonus shares are credited on the ex-date, which is an approximation.
-  - A dividend adjustment above 1% in `prev_close` is treated as an unexplained gap, which is conservative.
+  - **The gap check is provisional.** It assumes NSE adjusts the bhavcopy `PREVCLOSE` on split, bonus and large-dividend ex-dates. That is unverified, and the tests fabricate it. If it's false, the protection against false DRAWDOWN alerts never fires on real data. When your split-day sample arrives, the golden-file test must assert how `prev_close` behaves on the ex-date.
+  - Splits, bonuses and dividends in the corporate-actions list explain a gap. Any other gap excludes the stock from DRAWDOWN (from its purchase date on), RISK_SHIFT and scoring, and sends one 🟡 PRICE_GAP whenever the set of excluded stocks changes. Demergers and rights still count as gaps, because prices aren't adjusted for them.
+- **Post-merge coordinator fixes:**
+  - `pi ledger check` now applies the same split and bonus entries as the evening run (shared `portfolio_run.book_actions`), so a valid sale after a split isn't reported as an oversell.
+  - LEDGER_INVALID carries the subject LEDGER or HOLDINGS, so the per-(rule, subject) cooldown can't let one swallow the other.
+  - An edge-triggered alert is remembered only once it's delivered.
 
 ## 8. Phase 3: research (about 95 h). Needs the Kite backfill, which is approved. It can overlap with Phase 2.
 

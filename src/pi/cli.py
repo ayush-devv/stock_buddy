@@ -354,7 +354,8 @@ _ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")
 
 
 def _isin_lookup(root: Path):
-    """(lookup, note, close): the snapshot's isin_map (read-only), else format-only ids."""
+    """(lookup, note, con): the snapshot's isin_map (read-only), else format-only ids and
+    con None. The caller closes con."""
     snap = root / "data" / "pi_read.duckdb"
     if snap.exists():
         from pi.refdata import securities  # noqa: PLC0415
@@ -365,7 +366,7 @@ def _isin_lookup(root: Path):
         except Exception:
             con.close()
         else:
-            return (lambda isin: securities.security_for_isin(con, isin)), None, con.close
+            return (lambda isin: securities.security_for_isin(con, isin)), None, con
     ids: dict[str, int] = {}
 
     def fallback(isin: str) -> int | None:
@@ -373,8 +374,11 @@ def _isin_lookup(root: Path):
             return None
         return ids.setdefault(isin, len(ids) + 1)
 
-    note = "note: no ISIN map yet (run `pi run` once): ISINs checked for format only"
-    return fallback, note, lambda: None
+    note = (
+        "note: no ISIN map yet (run `pi run` once): ISINs checked for format only, "
+        "and splits/bonuses are not applied to the book"
+    )
+    return fallback, note, None
 
 
 @ledger_app.command("check")
@@ -396,11 +400,12 @@ def ledger_check() -> None:
     if not files:
         typer.echo("no ledger files in data/ledger/")
         return
-    lookup, note, close = _isin_lookup(root)
+    lookup, note, con = _isin_lookup(root)
     if note:
         typer.echo(note)
     bad = False
     entries: list = []
+    actions = None
     try:
         for f in files:
             try:
@@ -420,9 +425,20 @@ def ledger_check() -> None:
                 typer.echo(f"  {f.name}: ERROR {exc}")
                 continue
             typer.echo(f"  {f.name}: {len(got)} rows ok")
+        if con is not None and not bad and entries:
+            # Same split/bonus derivation as the evening run, so both build the same book.
+            from pi.portfolio_run import corporate_actions  # noqa: PLC0415
+            from pi.store.clock import utc_now  # noqa: PLC0415
+            from pi.store.raw import RawStore  # noqa: PLC0415
+
+            actions = corporate_actions(con, RawStore(root / "data" / "raw"), utc_now())
     finally:
-        close()
+        if con is not None:
+            con.close()
     if not bad and entries:
+        from pi.portfolio_run import book_actions  # noqa: PLC0415
+
+        entries += book_actions(actions, entries, datetime.now(IST).date())
         try:
             ledger_book.build(entries, cfg.tax)
         except (ledger_book.LedgerError, TaxScopeError) as exc:

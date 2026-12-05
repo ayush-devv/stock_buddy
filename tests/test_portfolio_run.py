@@ -233,7 +233,7 @@ def test_bad_trades_csv_fires_ledger_invalid_and_run_stays_ok(project: Path) -> 
     rec = Recorder()
     result = pipeline.run(project, now=NOW, notifier=rec)
     assert result.status == "ok" and result.exit_code == 0
-    assert rec.sent == ["🔴 LEDGER_INVALID"]
+    assert rec.sent == ["🔴 LEDGER_INVALID LEDGER"]
     got = steps(project)
     assert got["ledger"].startswith("error:") and "trades.csv" in got["ledger"]
     assert got["reconcile"] == "skipped:ledger unavailable"
@@ -249,7 +249,19 @@ def test_unknown_isin_is_a_ledger_error(project: Path) -> None:
     rec = Recorder()
     pipeline.run(project, now=NOW, notifier=rec)
     assert "unknown ISIN" in steps(project)["ledger"]
-    assert rec.sent == ["🔴 LEDGER_INVALID"]
+    assert rec.sent == ["🔴 LEDGER_INVALID LEDGER"]
+
+
+def test_a_holdings_error_soon_after_a_ledger_error_still_alerts(project: Path) -> None:
+    """Distinct subjects: the 20h cooldown is per (rule, subject), so one can't swallow the
+    other (and a cooled-down alert is not remembered as sent)."""
+    build(project)
+    ledger(project, trades="trade_date,symbol\n2026-10-05,AAA\n")
+    rec = Recorder()
+    pipeline.run(project, now=NOW, notifier=rec)
+    ledger(project, holdings="as_of,isin\nnope\n")  # ledger fixed, holdings file broken
+    pipeline.run(project, now=NOW + timedelta(hours=1), notifier=rec)
+    assert mine(rec) == ["🔴 LEDGER_INVALID LEDGER", "🔴 LEDGER_INVALID HOLDINGS"]
 
 
 def test_selling_more_than_held_is_a_ledger_error(project: Path) -> None:
@@ -258,7 +270,7 @@ def test_selling_more_than_held_is_a_ledger_error(project: Path) -> None:
     rec = Recorder()
     result = pipeline.run(project, now=NOW, notifier=rec)
     assert result.status == "ok"
-    assert "LedgerError" in steps(project)["ledger"] and rec.sent == ["🔴 LEDGER_INVALID"]
+    assert "LedgerError" in steps(project)["ledger"] and rec.sent == ["🔴 LEDGER_INVALID LEDGER"]
 
 
 def test_no_ledger_directory_skips_with_reasons(project: Path) -> None:
@@ -508,7 +520,7 @@ def test_ledger_error_does_not_also_fire_portfolio_failed(project: Path) -> None
     ledger(project, trades="trade_date,symbol\n2026-10-05,AAA\n")
     rec = Recorder()
     pipeline.run(project, now=NOW, notifier=rec)
-    assert rec.sent == ["🔴 LEDGER_INVALID"]
+    assert rec.sent == ["🔴 LEDGER_INVALID LEDGER"]
 
 
 def test_whole_step_crash_fires_portfolio_failed(
@@ -560,6 +572,23 @@ def test_selling_after_a_split_does_not_raise(project: Path) -> None:
     assert report(project, "reconcile")["mismatches"] == []
 
 
+def test_ledger_check_applies_the_same_split_as_the_evening_run(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Buy 10, 2:1 split, sell 15: valid. `pi ledger check` must not call it an oversell."""
+    from typer.testing import CliRunner
+
+    from pi.cli import app
+
+    sell = f"{DAYS[30]},AAA,{AAA},SELL,15,50,0,0,0,groww,\n"
+    split_project(project, SPLIT_BUY + sell, holdings_csv(aaa_qty=5))
+    pipeline.run(project, now=NOW)  # writes the snapshot with the ISIN map and symbol history
+    monkeypatch.setenv("PI_HOME", str(project))
+    result = CliRunner().invoke(app, ["ledger", "check"])
+    assert result.exit_code == 0, result.output
+    assert "book: builds ok" in result.output
+
+
 def test_prices_are_adjusted_as_of_the_newest_price_not_today(project: Path) -> None:
     build(project)
     ledger(project)
@@ -577,9 +606,22 @@ def test_unexplained_gap_excludes_drawdown_and_is_noted(project: Path) -> None:
     aaa[20:] = [x / 2 for x in aaa[20:]]  # a split nobody told us about, on day 20
     build(project, aaa=aaa, tri=tri, splits={"AAA": 20})
     ledger(project)
-    pipeline.run(project, now=NOW)
+    rec = Recorder()
+    pipeline.run(project, now=NOW, notifier=rec)
     assert query(project, "SELECT count(*) FROM alerts WHERE rule_id = 'DRAWDOWN'")[0][0] == 0
     assert "unadjusted corporate action" in steps(project)["analytics"]
+    assert mine(rec) == ["🟡 PRICE_GAP"]  # the exclusion is not silent
+    rec2 = Recorder()
+    pipeline.run(project, now=NOW + timedelta(days=1), notifier=rec2)
+    assert "🟡 PRICE_GAP" not in rec2.sent  # same set: edge-triggered, not re-sent
+
+
+def test_a_known_dividend_explains_a_prev_close_gap(project: Path) -> None:
+    build(project, splits={"AAA": 20})  # published prev_close differs on day 20 ...
+    store_corp(project, corp_action("dividend", "AAA", DAYS[20], amount=5.0))  # ... by a dividend
+    ledger(project)
+    pipeline.run(project, now=NOW)
+    assert "unadjusted corporate action" not in steps(project)["analytics"]
 
 
 def mine(rec: Recorder) -> list[str]:
@@ -607,12 +649,12 @@ def test_mismatch_and_ledger_alerts_are_edge_triggered(project: Path) -> None:
     ledger(project, trades=bad)
     for k in range(2, 4):
         pipeline.run(project, now=t + timedelta(days=k), notifier=rec2)
-    assert mine(rec2) == ["🔴 LEDGER_INVALID"]
+    assert mine(rec2) == ["🔴 LEDGER_INVALID LEDGER"]
     ledger(project)  # fixed, then broken again
     pipeline.run(project, now=t + timedelta(days=4), notifier=rec2)
     ledger(project, trades=bad)
     pipeline.run(project, now=t + timedelta(days=5), notifier=rec2)
-    assert mine(rec2) == ["🔴 LEDGER_INVALID"] * 2
+    assert mine(rec2) == ["🔴 LEDGER_INVALID LEDGER"] * 2
 
 
 def test_tax_carries_losses_forward_across_years() -> None:

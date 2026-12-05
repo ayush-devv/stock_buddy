@@ -181,7 +181,8 @@ def _write_report(ctx: _Ctx, kind: str, payload) -> None:
 def _edge(ctx: _Ctx, key: str, fingerprint: str | None, message: AlertMessage | None = None):
     """Edge-triggered run alert: fire only when `fingerprint` differs from the one already
     alerted for `key`; None means the problem is gone, which re-arms it. A fingerprint is
-    remembered only once the alert was delivered (an undelivered one retries next run)."""
+    remembered only once the alert was delivered (an undelivered or cooled-down one
+    retries next run)."""
     row = ctx.con.execute(
         "SELECT fingerprint FROM portfolio_alert_state WHERE key = ?", [key]
     ).fetchone()
@@ -194,14 +195,19 @@ def _edge(ctx: _Ctx, key: str, fingerprint: str | None, message: AlertMessage | 
     assert message is not None
     outcome = run_alerts.fire(ctx.con, message, ctx.notifier, ctx.now)
     ctx.result.run_alerts.append(outcome)
-    if outcome in ("delivered", "cooldown"):
+    # Only a delivered alert is remembered: one held back by the 20h cooldown (or undelivered)
+    # goes out on a later run instead of being marked as sent.
+    if outcome == "delivered":
         ctx.con.execute(
             "INSERT OR REPLACE INTO portfolio_alert_state VALUES (?, ?, ?)",
             [key, fingerprint, ctx.now],
         )
 
 
-LEDGER_INVALID = AlertMessage("red", "LEDGER_INVALID")
+# The subject keeps the two sources apart: run_alerts' cooldown is per (rule, subject), so a
+# shared subject would let one swallow the other.
+LEDGER_INVALID = AlertMessage("red", "LEDGER_INVALID", "LEDGER")
+HOLDINGS_INVALID = AlertMessage("red", "LEDGER_INVALID", "HOLDINGS")
 
 
 def _isin_to_sid(ctx: _Ctx) -> dict[str, int]:
@@ -261,10 +267,10 @@ def _lookup(ctx: _Ctx) -> Callable[[str], int | None]:
 # --------------------------------------------------------------------------- corp actions
 
 
-def _map_actions(ctx: _Ctx, latest: pl.DataFrame) -> pl.DataFrame:
+def _map_actions(con: duckdb.DuckDBPyConnection, latest: pl.DataFrame) -> pl.DataFrame:
     """Attach security_id by the symbol the security carried on the ex-date."""
     by_symbol: dict[str, list[tuple[date, date | None, int]]] = defaultdict(list)
-    for sid, sym, start, end in ctx.con.execute(
+    for sid, sym, start, end in con.execute(
         "SELECT security_id, symbol, valid_from, valid_to FROM symbol_history"
     ).fetchall():
         by_symbol[sym].append((start, end, int(sid)))
@@ -280,11 +286,18 @@ def _map_actions(ctx: _Ctx, latest: pl.DataFrame) -> pl.DataFrame:
     return latest.join(pl.DataFrame(pairs, schema=schema, orient="row"), on=["symbol", "ex_date"])
 
 
+def corporate_actions(
+    con: duckdb.DuckDBPyConnection, store: RawStore, cutoff: datetime
+) -> pl.DataFrame | None:
+    """The latest corporate-actions snapshot known by `cutoff`, with security ids (None if no
+    list is stored). `con` may be the read-only snapshot: it only reads symbol_history."""
+    corp = store.as_of("corp_actions", cutoff)
+    return _map_actions(con, latest_actions(corp)) if corp.height else None
+
+
 def _corp(ctx: _Ctx) -> pl.DataFrame | None:
-    """The latest corporate-actions snapshot with security ids; None if no list is stored."""
     if not ctx._corp_loaded:
-        corp = ctx.store.as_of("corp_actions", ctx.cutoff)
-        ctx.actions = _map_actions(ctx, latest_actions(corp)) if corp.height else None
+        ctx.actions = corporate_actions(ctx.con, ctx.store, ctx.cutoff)
         ctx._corp_loaded = True
     return ctx.actions
 
@@ -315,13 +328,14 @@ def _split_bonus(actions: pl.DataFrame | None) -> pl.DataFrame:
     )
 
 
-def _book_actions(ctx: _Ctx, entries: list) -> list:
+def book_actions(actions: pl.DataFrame | None, entries: list, asof: date) -> list:
     """Split and Bonus ledger entries for the securities the entries hold, with ex_date up to
-    asof. A bonus is taken as allotted and credited on its ex-date (an approximation)."""
+    asof. A bonus is taken as allotted and credited on its ex-date (an approximation).
+    Shared with `pi ledger check` so the check and the evening run build the same book."""
     held = {e.security for e in entries}
     rows = (
-        _split_bonus(_corp(ctx))
-        .filter(pl.col("security_id").is_in(held) & (pl.col("ex_date") <= ctx.asof))
+        _split_bonus(actions)
+        .filter(pl.col("security_id").is_in(held) & (pl.col("ex_date") <= asof))
         .sort("ex_date", "security_id")
     )
     out: list = []
@@ -358,7 +372,7 @@ def _load_ledger(ctx: _Ctx) -> None:
             entries += load_trades(p, lookup, holidays)
         except TradeImportError as exc:
             raise TradeImportError(f"{p.name}: {exc}") from exc
-    entries += _book_actions(ctx, entries)
+    entries += book_actions(_corp(ctx), entries, ctx.asof)
     ctx.entries, ctx.book = entries, ledger.build(entries, ctx.cfg.tax)
 
 
@@ -404,7 +418,7 @@ def _step_reconcile(ctx: _Ctx) -> None:
         raise
     except TradeImportError as exc:
         ctx.alerted = True
-        _edge(ctx, inv, str(exc), LEDGER_INVALID)
+        _edge(ctx, inv, str(exc), HOLDINGS_INVALID)
         raise
     _edge(ctx, inv, None)
     as_of = max(h.as_of for h in held)
@@ -425,10 +439,21 @@ def _step_reconcile(ctx: _Ctx) -> None:
 # --------------------------------------------------------------------------- 3. prices
 
 
-def _unexplained_gaps(rows: pl.DataFrame, split_bonus: pl.DataFrame) -> dict[int, list[date]]:
+def _explaining_ex_dates(actions: pl.DataFrame | None) -> pl.DataFrame:
+    """(security_id, ex_date) of known actions that explain a prev_close gap: splits and
+    bonuses (which we adjust for) and dividends (a small, real price drop). Demergers and
+    rights are left out on purpose: we don't adjust for them, so the gap stays flagged."""
+    split_bonus = _split_bonus(actions).select("security_id", "ex_date")
+    if actions is None:
+        return split_bonus
+    divs = actions.filter(pl.col("action_type") == "dividend").select("security_id", "ex_date")
+    return pl.concat([split_bonus, divs.cast(split_bonus.schema)])
+
+
+def _unexplained_gaps(rows: pl.DataFrame, explaining: pl.DataFrame) -> dict[int, list[date]]:
     """Days where the exchange's published prev_close differs from our previous raw close by
-    more than GAP_TOL, with no split or bonus ex-dated in between: a corporate action (or a
-    dividend adjustment) our adjustment does not know about."""
+    more than GAP_TOL, with no split, bonus or dividend ex-dated in between: a corporate
+    action our adjustment does not know about."""
     gaps = (
         rows.sort("security_id", "trade_date")
         .with_columns(
@@ -443,7 +468,7 @@ def _unexplained_gaps(rows: pl.DataFrame, split_bonus: pl.DataFrame) -> dict[int
         .select("security_id", "trade_date", "_pd")
     )
     explained: dict[int, list[date]] = defaultdict(list)
-    for sid, _, ex, _, _ in split_bonus.iter_rows():
+    for sid, ex in explaining.iter_rows():
         explained[sid].append(ex)
     out: dict[int, list[date]] = defaultdict(list)
     for sid, d, prev in gaps.iter_rows():
@@ -484,7 +509,7 @@ def _step_prices(ctx: _Ctx) -> None:
         raise _Skip("no bhavcopy rows map to known securities")
     asof = rows["trade_date"].max()
     split_bonus = _split_bonus(_corp(ctx))
-    ctx.gaps = _unexplained_gaps(rows, split_bonus)
+    ctx.gaps = _unexplained_gaps(rows, _explaining_ex_dates(_corp(ctx)))
     # adjust as of the newest price date, not today: an ex-date after it must not touch it
     ctx.prices = adjust_prices(rows.drop("prev_close"), split_bonus, asof)
     ctx.asof = ctx.result.asof = asof
@@ -706,6 +731,13 @@ def _step_analytics(ctx: _Ctx) -> None:
             "possible unadjusted corporate action, excluded from DRAWDOWN, RISK_SHIFT and "
             f"scoring: {', '.join(flagged)}"
         )
+    # Tell the user, once per change of the set: a silently excluded holding gets no red alert.
+    _edge(
+        ctx,
+        "price_gap",
+        ",".join(sorted(flagged)) or None,
+        AlertMessage("yellow", "PRICE_GAP"),
+    )
 
     def sub(name: str, fn: Callable[[], str | None]) -> None:
         try:
