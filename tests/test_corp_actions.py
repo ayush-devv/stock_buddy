@@ -40,11 +40,30 @@ def test_face_value_split_is_reduced_ratio() -> None:
     assert one("SUB-DIVISION from rs 5 per share to rs 1 per share") == ca.ActionPart("split", 5, 1)
 
 
-def test_irregular_split_raises() -> None:
-    with pytest.raises(ParseError):
-        ca.classify("Face Value Split From Rs 10/- To Rs 4/- Per Share")
-    with pytest.raises(ParseError):  # consolidation is not an integer ratio either
-        ca.classify("Face Value Split From Rs 2/- To Rs 10/- Per Share")
+def test_irregular_split_is_reduced_fraction_not_an_error() -> None:
+    assert one("Face Value Split From Rs 10/- To Rs 4/- Per Share") == ca.ActionPart("split", 5, 2)
+
+
+def test_consolidation_is_a_fractional_split() -> None:
+    assert one("Consolidation of Shares - From Rs 1/- To Rs 10/-") == ca.ActionPart("split", 1, 10)
+
+
+def test_unit_ratio_split_is_other() -> None:
+    assert one("Face Value Split From Rs 10/- To Rs 10/- Per Share") == ca.ActionPart("other")
+
+
+def test_dividend_amount_with_dash() -> None:
+    assert one("Dividend - Rs - 11 Per Share") == ca.ActionPart("dividend", amount=11.0)
+
+
+def test_range_filename_uses_later_date() -> None:
+    name = "CF-CA-equities-06-09-2026-to-06-12-2026.csv"
+    assert ca.parse(CSV, name).trade_date == date(2026, 12, 6)
+
+
+def test_two_dates_without_to_raise() -> None:
+    with pytest.raises(ParseError, match="ambiguous"):
+        ca.parse(CSV, "CF-CA-06-09-2026-06-12-2026.csv")
 
 
 def test_split_without_face_values_is_other_not_guessed() -> None:
