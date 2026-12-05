@@ -55,10 +55,27 @@ def test_robust_z_clips_both_tails() -> None:
     assert z[3] == approx(0.0)
 
 
-def test_robust_z_zero_mad_gives_zero() -> None:
-    # median 5, |dev| = 0 0 0 4, MAD = 0: everything is "typical".
-    z = f.robust_z({1: 5.0, 2: 5.0, 3: 5.0, 4: 9.0}, 3.0)
-    assert z == {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+def test_robust_z_zero_mad_falls_back_to_mean_deviation() -> None:
+    # [5, 5, 5, 5, 9]: median 5, |dev| = 0 0 0 0 4, MAD = 0. Fallback scale =
+    # 1.2533 * mean|dev| = 1.2533 * 0.8 = 1.00264, so the 9 has z = 4 / 1.00264 = 3.989.
+    vals = {1: 5.0, 2: 5.0, 3: 5.0, 4: 5.0, 5: 9.0}
+    z = f.robust_z(vals, 10.0)
+    assert z[5] == approx(4 / 1.00264)
+    assert [z[i] for i in (1, 2, 3, 4)] == [0.0] * 4
+    assert f.robust_z(vals, 3.0)[5] == 3.0  # clipped at winsor 3
+
+
+def test_robust_z_all_identical_gives_zero() -> None:
+    assert f.robust_z({1: 5.0, 2: 5.0, 3: 5.0, 4: 5.0}, 3.0) == dict.fromkeys((1, 2, 3, 4), 0.0)
+
+
+def test_invalid_price_series_is_unavailable_not_fatal() -> None:
+    bad = flat_then(97)
+    bad[10] = math.nan
+    r = f.factor_report({**UNIVERSE, 8: bad}, {1: 0.5, 2: 0.5}, RULES)
+    assert r.insufficient == (8,)
+    assert all(math.isnan(v) for v in f.raw_factors(bad).values())
+    assert r.factors["high_52w"].portfolio == approx(0.5 * Z[1] + 0.5 * Z[2])
 
 
 def test_robust_z_needs_three_values() -> None:
@@ -186,6 +203,9 @@ def test_raw_factors_match_definitions() -> None:
 def test_no_look_ahead() -> None:
     u = noisy_universe()
     d = 290
+    # Honest scope: the API only takes prices up to D, so this shows the scores are a
+    # deterministic function of the truncated slice, not that the code defends against
+    # look-ahead. Keeping future data out is the caller's job (store.as_of).
     altered = {i: p.copy() for i, p in u.items()}
     for p in altered.values():
         p[d:] *= 3.0  # rewrite everything after D
