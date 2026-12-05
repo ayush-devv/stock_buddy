@@ -15,8 +15,10 @@ from pi.model.metrics import (
     decile_edge_table,
     decile_spread,
     deflated_sharpe,
+    folds_to_dates,
     pbo,
 )
+from pi.research.splits import Fold
 
 
 def test_auc_hand_worked():
@@ -109,3 +111,34 @@ def test_pbo_bounds_and_dominance():
     assert 0.2 < pbo(noise) < 0.8
     with pytest.raises(ValueError):
         pbo(noise, n_splits=5)
+
+
+def test_block_bootstrap_widens_on_autocorrelated_data():
+    rng = np.random.default_rng(5)
+    level = 0.0
+    months = {}
+    for m in range(48):
+        level = 0.9 * level + rng.normal()  # slowly drifting monthly mean
+        months[m] = (level + rng.normal(0, 0.3, 10)).reshape(-1, 1)
+    stat = lambda a: float(a.mean())  # noqa: E731
+    lo1, hi1 = block_bootstrap_ci(months, stat, n=400, seed=2, block_months=1)
+    lo4, hi4 = block_bootstrap_ci(months, stat, n=400, seed=2, block_months=4)
+    assert hi4 - lo4 > 1.2 * (hi1 - lo1)
+    assert (lo4, hi4) == block_bootstrap_ci(months, stat, n=400, seed=2, block_months=4)
+    # block longer than the history is clipped, not an error
+    block_bootstrap_ci({0: months[0], 1: months[1]}, stat, n=10, block_months=4)
+
+
+def test_decile_spread_all_tied_is_nan():
+    df = _ranked_panel(True).with_columns(p=pl.lit(0.5))
+    assert np.isnan(decile_spread(df))
+    assert len(decile_edge_table(df)) == 1  # every stock in one decile
+
+
+def test_folds_to_dates_maps_positions():
+    samples = [date(2024, 1, d) for d in (1, 2, 3, 4, 5)]
+    out = folds_to_dates([Fold((0, 1), (3, 4)), Fold((0, 1, 2), (4,))], samples)
+    assert out[0] == ([samples[0], samples[1]], [samples[3], samples[4]])
+    assert out[1][1] == [samples[4]]
+    with pytest.raises(ValueError):
+        folds_to_dates([Fold((0,), (9,))], samples)

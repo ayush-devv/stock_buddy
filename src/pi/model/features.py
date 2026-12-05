@@ -1,5 +1,8 @@
 """Model features (WP C2, architecture §8): the four factor values as of each sample date.
 
+`prices` must already be adjusted for splits and bonuses (one consistent adjustment date);
+ratios such as momentum are meaningless across an unadjusted split.
+
 Reuses `pi.analytics.factors.raw_factors` on the closes up to and including the sample date,
 so a row after the date can never leak in. A stock needs a close on the sample date to get a
 row (a suspended or delisted stock cannot be bought that day); too little history gives NaN.

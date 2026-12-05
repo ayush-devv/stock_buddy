@@ -71,7 +71,17 @@ GATE_VERDICTS_DDL = (
         lockbox_metrics_json VARCHAR
     )""",
 )
-MIGRATIONS: tuple[tuple[str, ...], ...] = (lockbox.DDL + TRIALS_DDL, GATE_VERDICTS_DDL)
+GATE_VERDICTS_V2 = (
+    "ALTER TABLE gate_verdicts ADD COLUMN trial_id VARCHAR",
+    "ALTER TABLE gate_verdicts ADD COLUMN deflated_sharpe DOUBLE",
+    "ALTER TABLE gate_verdicts ADD COLUMN pbo DOUBLE",
+    "ALTER TABLE gate_verdicts ADD COLUMN trial_count INTEGER",
+)
+MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    lockbox.DDL + TRIALS_DDL,
+    GATE_VERDICTS_DDL,
+    GATE_VERDICTS_V2,
+)
 GENESIS = "0" * 64
 _CHAIN_FIELDS = (
     "seq", "trial_id", "kind", "created_at", "config_hash", "gate_spec_hash",
