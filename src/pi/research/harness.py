@@ -58,7 +58,20 @@ TRIALS_DDL = (
         row_hash VARCHAR NOT NULL
     )""",
 )
-MIGRATIONS: tuple[tuple[str, ...], ...] = (lockbox.DDL + TRIALS_DDL,)
+GATE_VERDICTS_DDL = (
+    """CREATE TABLE IF NOT EXISTS gate_verdicts (
+        seq INTEGER PRIMARY KEY,
+        created_at TIMESTAMPTZ,
+        gate_spec_hash VARCHAR,
+        seal_start DATE,
+        passed BOOLEAN,
+        state VARCHAR,
+        reasons_json VARCHAR,
+        wf_metrics_json VARCHAR,
+        lockbox_metrics_json VARCHAR
+    )""",
+)
+MIGRATIONS: tuple[tuple[str, ...], ...] = (lockbox.DDL + TRIALS_DDL, GATE_VERDICTS_DDL)
 GENESIS = "0" * 64
 _CHAIN_FIELDS = (
     "seq", "trial_id", "kind", "created_at", "config_hash", "gate_spec_hash",
@@ -130,6 +143,11 @@ def _append(con: duckdb.DuckDBPyConnection, fields: dict[str, object]) -> None:
         f"INSERT INTO trials ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
         [fields[c] for c in cols],
     )
+
+
+def append_trial(con: duckdb.DuckDBPyConnection, fields: dict[str, object]) -> None:
+    """Public wrapper: append one row to the hash-chained trial log."""
+    _append(con, fields)
 
 
 def verify_chain(con: duckdb.DuckDBPyConnection) -> list[str]:
