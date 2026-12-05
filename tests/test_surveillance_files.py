@@ -24,6 +24,8 @@ def parse(text: str, name: str = "gsm_20-11-2026.csv"):
 
 
 def stages(out) -> list[tuple[str, str | None, str]]:
+    if isinstance(out, list):
+        return [r for o in out for r in stages(o)]
     return list(zip(out.frame["symbol"], out.frame["isin"], out.frame["stage"], strict=True))
 
 
@@ -64,7 +66,10 @@ def test_asm_from_column_names() -> None:
         "CCC,INE000C01011,IV,Stage II\n",
         "asm_2026-11-20.csv",
     )
-    assert out.source == "surveillance_asm"
+    assert [(o.source, o.frame.height) for o in out] == [
+        ("surveillance_asm_lt", 2),
+        ("surveillance_asm_st", 2),
+    ]
     assert sorted((s, st) for s, _, st in stages(out)) == [
         ("AAA", "ASM-LT-2"),
         ("BBB", "ASM-ST-1"),
@@ -79,8 +84,56 @@ def test_asm_from_labels() -> None:
         "CCC,INE000C01011,Long Term ASM Stage III\n",
         "list-20112026.csv",
     )
-    assert out.source == "surveillance_asm"
-    assert [s for *_, s in stages(out)] == ["ASM-LT-2", "ASM-ST-1", "ASM-LT-3"]
+    assert sorted(o.source for o in out) == ["surveillance_asm_lt", "surveillance_asm_st"]
+    assert sorted(s for *_, s in stages(out)) == ["ASM-LT-2", "ASM-LT-3", "ASM-ST-1"]
+
+
+def test_asm_single_term_file_gives_one_parsed() -> None:
+    out = parse("Symbol,ISIN,Stage\nAAA,INE000A01011,LTASM Stage II\n", "asm_20112026.csv")
+    assert not isinstance(out, list)
+    assert out.source == "surveillance_asm_lt"
+
+
+@pytest.mark.parametrize(
+    ("title", "name", "source"),
+    [
+        ("Long Term ASM list\n", "asm_20-11-2026.csv", "surveillance_asm_lt"),
+        ("", "asm_st_20-11-2026.csv", "surveillance_asm_st"),
+        ("", "LT_ASM_20-11-2026.csv", "surveillance_asm_lt"),
+        ("", "asm_longterm_20-11-2026.csv", "surveillance_asm_lt"),
+        ("", "asm_shortterm_20-11-2026.csv", "surveillance_asm_st"),
+    ],
+)
+def test_asm_term_from_title_or_filename(title: str, name: str, source: str) -> None:
+    out = parse(f"{title}Symbol,ISIN,ASM Stage\nAAA,INE000A01011,Stage 1\n", name)
+    assert out.source == source
+
+
+def test_asm_term_conflict_raises() -> None:
+    with pytest.raises(ParseError, match="title says"):
+        parse("Short Term ASM\nSymbol,ISIN,Stage\nAAA,,1\n", "asm_lt_20-11-2026.csv")
+
+
+def test_gsm_stage_zero() -> None:
+    assert stages(parse("Symbol,ISIN,GSM Stage\nAAA,INE000A01011,Stage 0\n"))[0][2] == "GSM-0"
+
+
+def test_list_kind_matches_whole_tokens() -> None:
+    one = "Symbol,ISIN,Stage\nAAA,INE000A01011,Stage 1\n"
+    with pytest.raises(ParseError, match="cannot tell"):
+        parse(one, "plasma_20-11-2026.csv")
+    assert parse(one, "esm_list.csv-20-11-2026").source == "surveillance_esm"
+
+
+def test_per_row_date_column_falls_back() -> None:
+    text = (
+        "Symbol,ISIN,GSM Stage,Date\nAAA,INE000A01011,1,01/10/2026\nBBB,INE000B01011,2,05/11/2026\n"
+    )
+    assert parse(text, "gsm_20-11-2026.csv").trade_date == D
+    assert parse("Title 21-11-2026\n" + text, "gsm_20-11-2026.csv").trade_date == date(2026, 11, 21)
+    # "Effective Date" is no longer a list-date column
+    eff = "Symbol,ISIN,GSM Stage,Effective Date\nAAA,INE000A01011,1,01/10/2026\n"
+    assert parse(eff, "gsm_20-11-2026.csv").trade_date == D
 
 
 def test_asm_without_term_raises() -> None:
@@ -88,7 +141,7 @@ def test_asm_without_term_raises() -> None:
         parse("Symbol,ISIN,ASM Stage\nAAA,INE000A01011,Stage II\n", "asm_20-11-2026.csv")
 
 
-@pytest.mark.parametrize("label", ["Stage VII", "Stage 0", "Stage X", "Foo", "Stage I II"])
+@pytest.mark.parametrize("label", ["Stage VII", "Stage 7", "Stage X", "Foo", "Stage I II"])
 def test_unknown_label_raises_naming_it(label: str) -> None:
     with pytest.raises(ParseError, match=f"'{label}'"):
         parse(f"Symbol,ISIN,GSM Stage\nAAA,INE000A01011,{label}\n")
